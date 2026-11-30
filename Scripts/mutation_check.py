@@ -16,6 +16,7 @@ POLICY = "Sources/DurableTasks/PollPolicy.swift"
 ELICITATION = "Sources/DurableTasks/Elicitation.swift"
 STORE = "Sources/DurableTasks/TaskStore.swift"
 TRANSPORT = "Sources/DurableTasks/Transport.swift"
+MODEL = "Sources/DurableTasks/TaskModel.swift"
 
 # (guarantee, file, original text, mutant text, test class that must fail)
 MUTANTS = [
@@ -103,6 +104,13 @@ MUTANTS = [
     ("stored links keep the configured limit",
      REGISTRY, "let urlLimit = Saturating.increment(elicitationPolicy.maxURLLength)", "let urlLimit = 4_001",
      "RobustnessTests"),
+    ("server summaries are cleaned before they are shown",
+     MODEL, "String(ElicitationPolicy.clean(text).prefix(summaryLimit))", "String(text.prefix(summaryLimit))",
+     "RobustnessTests"),
+    ("an untrackable task is lost, not reported as a server failure",
+     REGISTRY, "            current.summary = TaskRecord.unusableTaskIdSummary\n            records[localId] = current\n            transition(localId, to: .lost)",
+     "            handleFailure(TransportError.rejected(\"unusable task id\"), for: localId, duringSubmit: current.taskId == nil)",
+     "RobustnessTests"),
     ("capacity is enforced",
      REGISTRY, "guard records.count < policy.maxRecords else", "guard true else", "LifecycleTests"),
     ("a refused prompt can only be declined",
@@ -123,14 +131,18 @@ MUTANTS = [
      ELICITATION, "if words.contains(where: credentialWords.contains) { return true }", "_ = words",
      "ElicitationPolicyTests"),
     ("a message asking for a credential refuses free-text fields",
-     ELICITATION, "let messageAsksForCredential = Self.looksLikeCredential(Self.clean(request.message))",
+     ELICITATION, "let messageAsksForCredential = Self.looksLikeCredential(request.message)",
      "let messageAsksForCredential = false", "ElicitationPolicyTests"),
     ("field names with control characters are refused",
      ELICITATION, "guard clean(field.name) == field.name else", "guard true else", "ElicitationPolicyTests"),
     ("2FA in capitals is refused",
      ELICITATION, "\"onetimepassword\", \"2fa\",", "\"onetimepassword\",", "ElicitationPolicyTests"),
-    ("invisible characters cannot split a credential word in a title",
-     ELICITATION, "Self.looksLikeCredential(Self.clean(field.title ?? \"\"))", "Self.looksLikeCredential(field.title ?? \"\")",
+    ("invisible characters are removed before words are matched",
+     ELICITATION, "let cleaned = clean(text)", "let cleaned = text", "ElicitationPolicyTests"),
+    ("default-ignorable characters (CGJ, variation selectors, fillers) are removed",
+     ELICITATION, "if scalar.properties.isDefaultIgnorableCodePoint { continue }", "", "ElicitationPolicyTests"),
+    ("full-width and mathematical letters are folded before matching",
+     ELICITATION, "let prepared = cleaned.precomposedStringWithCompatibilityMapping", "let prepared = cleaned",
      "ElicitationPolicyTests"),
     ("the number of choices is capped",
      ELICITATION, "guard values.count <= FormSchema.maxEnumValues else", "guard true else", "ElicitationPolicyTests"),

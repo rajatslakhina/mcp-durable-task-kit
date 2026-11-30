@@ -277,14 +277,15 @@ public struct ElicitationPolicy: Sendable, Equatable {
     static let credentialWords: Set<String> = [
         "password", "passwd", "pwd", "pass", "passcode", "passphrase", "pin", "secret", "token",
         "otp", "totp", "hotp", "mfa", "2fa", "credential", "credentials", "cvv", "cvc", "ssn",
-        "seed", "mnemonic",
+        "seed", "mnemonic", "passkey",
     ]
 
     /// Credentials spelled as two or three words (`apiKey`, `oneTimeCode`, `smsCode`).
     static let credentialPhrases: Set<String> = [
         "apikey", "privatekey", "accesskey", "secretkey", "signingkey", "licensekey", "authkey",
         "securitycode", "verificationcode", "smscode", "authcode", "recoverycode", "backupcode",
-        "resetcode", "onetimecode", "onetimepassword", "2fa",
+        "resetcode", "onetimecode", "onetimepassword", "2fa", "authorizationcode", "cardnumber",
+        "creditcard", "recoveryphrase", "socialsecuritynumber",
     ]
 
     /// Evaluates a request. Pass the server name the client started the task with as
@@ -314,11 +315,14 @@ public struct ElicitationPolicy: Sendable, Equatable {
         return cleaned.count > maxMessageLength ? String(cleaned.prefix(maxMessageLength)) + "…" : cleaned
     }
 
-    /// Removes control characters (`Cc`) and format characters (`Cf`, which includes the
-    /// bidirectional overrides used to make text read differently from how it is stored).
+    /// Removes control characters (`Cc`), format characters (`Cf`, which includes the
+    /// bidirectional overrides used to make text read differently from how it is stored) and
+    /// every other default-ignorable code point (combining grapheme joiner, variation
+    /// selectors, Hangul fillers…): characters that render as nothing but can split a word.
     static func clean(_ text: String) -> String {
         var scalars = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
+            if scalar.properties.isDefaultIgnorableCodePoint { continue }
             switch scalar.properties.generalCategory {
             case .control, .format: continue
             default: scalars.append(scalar)
@@ -333,13 +337,13 @@ public struct ElicitationPolicy: Sendable, Equatable {
         var refusals: [ElicitationRefusal] = []
         for field in schema.fields {
             let isPasswordFormat = field.format?.lowercased() == "password"
-            if isPasswordFormat || Self.looksLikeCredential(field.name) || Self.looksLikeCredential(Self.clean(field.title ?? "")) {
+            if isPasswordFormat || Self.looksLikeCredential(field.name) || Self.looksLikeCredential(field.title ?? "") {
                 refusals.append(.credentialField(field.name))
             }
         }
         // The field names can be innocent while the message asks for the secret
         // ("I need your production API key" over a field called `value`).
-        let messageAsksForCredential = Self.looksLikeCredential(Self.clean(request.message))
+        let messageAsksForCredential = Self.looksLikeCredential(request.message)
         if messageAsksForCredential {
             for field in schema.fields where Self.isFreeText(field) && !refusals.contains(.credentialField(field.name)) {
                 refusals.append(.freeTextUnderCredentialMessage(field.name))
@@ -433,7 +437,11 @@ public struct ElicitationPolicy: Sendable, Equatable {
     /// each word against `credentialWords` and each run of two or three adjacent words
     /// (`api`+`key`, `one`+`time`+`code`) against `credentialPhrases`.
     static func looksLikeCredential(_ text: String) -> Bool {
-        let words = words(in: text)
+        // Invisible characters are removed first, then compatibility forms are folded
+        // (full-width `ＰＩＮ`, mathematical `𝐏𝐀𝐒𝐒𝐖𝐎𝐑𝐃` -> plain Latin) before words are split.
+        let cleaned = clean(text)
+        let prepared = cleaned.precomposedStringWithCompatibilityMapping
+        let words = words(in: prepared)
         if words.contains(where: credentialWords.contains) { return true }
         for length in 2...3 where words.count >= length {
             for start in 0...(words.count - length) {

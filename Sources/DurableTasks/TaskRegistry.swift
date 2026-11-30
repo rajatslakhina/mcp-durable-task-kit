@@ -184,12 +184,13 @@ public actor TaskRegistry {
             record.consecutiveFailures = max(0, record.consecutiveFailures)
             record.resubmits = max(0, record.resubmits)
             // An edited or older file gets the same caps as live responses.
-            if let summary = record.summary { record.summary = String(summary.prefix(TaskRecord.summaryLimit)) }
+            if let summary = record.summary { record.summary = TaskRecord.displaySummary(summary) }
             if let question = record.pendingInput {
                 record.pendingInput = question.requestId.count <= ElicitationRequest.maxRequestIdLength
                     ? boundedQuestion(question) : nil
             }
             if let taskId = record.taskId, taskId.isEmpty || taskId.count > PushHint.maxTaskIdLength {
+                record.summary = TaskRecord.unusableTaskIdSummary
                 record.phase = .lost
                 record.pendingInput = nil
                 record.pendingAnswer = nil
@@ -538,7 +539,7 @@ public actor TaskRegistry {
         let now = clock.nowMs()
         if duringSubmit, case let .rejected(reason)? = error as? TransportError {
             // The server refused the submit itself, so there is no task to wait for.
-            current.summary = String("rejected: \(reason)".prefix(TaskRecord.summaryLimit))
+            current.summary = TaskRecord.displaySummary("rejected: \(reason)")
             records[localId] = current
             transition(localId, to: .remote(.failed))
             return
@@ -582,7 +583,11 @@ public actor TaskRegistry {
         // oversized one is treated as a bad exchange rather than stored.
         let usableTaskId = !snapshot.taskId.isEmpty && snapshot.taskId.count <= PushHint.maxTaskIdLength
         guard usableTaskId else {
-            handleFailure(TransportError.rejected("unusable task id"), for: localId, duringSubmit: current.taskId == nil)
+            // The server accepted the job, but this client cannot track it. That is a client-side
+            // dead end (`.lost`), not a server failure: the job may well still be running.
+            current.summary = TaskRecord.unusableTaskIdSummary
+            records[localId] = current
+            transition(localId, to: .lost)
             return
         }
         lastAppliedIssue[localId] = issue
@@ -601,7 +606,7 @@ public actor TaskRegistry {
         current.lastContactMs = now
         current.consecutiveFailures = 0
         if let summary = snapshot.summary {
-            current.summary = String(summary.prefix(TaskRecord.summaryLimit))
+            current.summary = TaskRecord.displaySummary(summary)
         }
 
         var next = TaskPhase.remote(snapshot.status)

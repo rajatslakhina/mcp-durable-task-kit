@@ -68,7 +68,8 @@ public struct ServerTaskSnapshot: Codable, Sendable, Equatable {
     public var pollIntervalMs: Int64?
     /// Present when `status == .inputRequired`.
     public var inputRequest: ElicitationRequest?
-    /// Optional progress or result text, shown to the user (truncated to 500 characters).
+    /// Optional progress or result text, shown to the user (cleaned of invisible and bidi
+    /// characters, truncated to 500 characters).
     public var summary: String?
 
     public init(
@@ -137,6 +138,13 @@ public struct TaskRecord: Codable, Sendable, Equatable, Identifiable {
 
     static let answeredHistoryLimit = 16
     static let summaryLimit = 500
+    static let unusableTaskIdSummary =
+        "server task id is empty or longer than 128 characters; the job may still be running"
+
+    /// Server text as it may be shown: invisible and bidi-override characters removed, capped.
+    static func displaySummary(_ text: String) -> String {
+        String(ElicitationPolicy.clean(text).prefix(summaryLimit))
+    }
 
     init(localId: String, serverName: String, toolName: String, arguments: [String: String], nowMs: Int64) {
         self.localId = localId

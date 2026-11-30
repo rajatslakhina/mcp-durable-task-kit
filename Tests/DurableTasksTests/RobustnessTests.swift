@@ -298,22 +298,37 @@ final class RobustnessTests: XCTestCase {
         let record = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
 
         XCTAssertNil(record.taskId)
-        XCTAssertEqual(record.phase, .remote(.failed))
-        XCTAssertEqual(record.summary, "rejected: unusable task id")
+        XCTAssertEqual(record.phase, .lost, "the server never said the job failed")
+        XCTAssertEqual(record.summary, TaskRecord.unusableTaskIdSummary)
     }
 
     func testRestoreAppliesTheSameCapsToAnEditedFile() async throws {
-        var edited = TaskRecord(localId: "L", serverName: "s", toolName: "t", arguments: [:], nowMs: 0)
-        edited.taskId = String(repeating: "t", count: PushHint.maxTaskIdLength + 1)
-        edited.phase = .remote(.working)
-        edited.summary = String(repeating: "s", count: 10_000)
-        let harness = Harness(transport: QueueTransport(), store: InMemoryTaskStore(records: [edited]))
+        var badId = TaskRecord(localId: "L", serverName: "s", toolName: "t", arguments: [:], nowMs: 0)
+        badId.taskId = String(repeating: "t", count: PushHint.maxTaskIdLength + 1)
+        badId.phase = .remote(.working)
+        var longText = TaskRecord(localId: "M", serverName: "s", toolName: "t", arguments: [:], nowMs: 1)
+        longText.taskId = "T-M"
+        longText.phase = .remote(.working)
+        longText.summary = "\u{202E}" + String(repeating: "s", count: 10_000)
+        let harness = Harness(transport: QueueTransport(), store: InMemoryTaskStore(records: [badId, longText]))
 
         await harness.registry.restore()
 
         let restored = await harness.registry.record("L")
         XCTAssertEqual(restored?.phase, .lost, "a task id that cannot be sent back is unusable")
-        XCTAssertEqual(restored?.summary?.count, TaskRecord.summaryLimit)
+        XCTAssertEqual(restored?.summary, TaskRecord.unusableTaskIdSummary)
+        let capped = await harness.registry.record("M")
+        XCTAssertEqual(capped?.summary, String(repeating: "s", count: TaskRecord.summaryLimit))
+    }
+
+    func testServerSummariesAreCleanedBeforeTheyAreShown() async throws {
+        let transport = QueueTransport()
+        await transport.queue(submits: [.success(ServerTaskSnapshot(taskId: "T1", status: .working, summary: "copied \u{202E}321 rows"))])
+        let harness = Harness(transport: transport)
+
+        let record = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+
+        XCTAssertEqual(record.summary, "copied 321 rows")
     }
 
     func testALinkWithinAConfiguredLimitAboveTheDefaultIsKeptWhole() async throws {

@@ -23,6 +23,8 @@ final class ElicitationPolicyTests: XCTestCase {
             "password", "apiKey", "api_key", "API-Key", "accessToken", "OTPCode", "pinCode",
             "clientSecret", "seed phrase", "privateKey", "cardCVV", "oneTimeCode", "verificationCode",
             "smsCode", "securityCode", "accessKey", "licenseKey", "pwd", "pass", "cvv2", "2FA", "2FACode", "2fa",
+            "socialSecurityNumber", "cardNumber", "creditCard", "passkey", "authorizationCode", "recoveryPhrase",
+            "ＰＩＮ", "𝐏𝐀𝐒𝐒𝐖𝐎𝐑𝐃",
         ]
         for name in names {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
@@ -156,10 +158,19 @@ final class ElicitationPolicyTests: XCTestCase {
 
     func testInvisibleCharactersCannotSplitACredentialWordInATitle() {
         let policy = ElicitationPolicy()
-        for title in ["P\u{200B}IN", "Se\u{2060}cret", "To\u{200D}ken"] {
+        for title in [
+            "P\u{200B}IN", "Se\u{2060}cret", "To\u{200D}ken", "P\u{034F}IN", "To\u{FE0F}ken", "PI\u{3164}N",
+            "Pass\u{180B}word",
+        ] {
             let verdict = policy.evaluate(form([FieldSchema(name: "value", title: title, type: .string)]))
             XCTAssertEqual(refusedFields(verdict), ["value"], "title \(title.debugDescription) should be refused")
         }
+    }
+
+    func testAFieldNameWithAnInvisibleCharacterIsRefused() {
+        XCTAssertEqual(
+            ElicitationPolicy().evaluate(form([FieldSchema(name: "p\u{034F}assword", type: .string)])),
+            .refused([.malformedForm("a field name contains control characters")]))
     }
 
     func testServerSuppliedTextIsCapped() {
@@ -200,7 +211,9 @@ final class ElicitationPolicyTests: XCTestCase {
     func testControlAndBidiOverrideCharactersAreStrippedFromWhatIsShown() {
         let request = ElicitationRequest(
             requestId: "r", serverName: "build-agent",
-            message: "Approve\u{0007} the \u{202E}txt.exe\u{202C} upload",
+            // U+0007 is a control character, U+202E/U+202C are bidi overrides (format and
+            // default-ignorable), U+FFF9 is a format character that is not default-ignorable.
+            message: "Approve\u{0007} the \u{202E}txt.exe\u{202C} upload\u{FFF9}",
             mode: .form(FormSchema(fields: [FieldSchema(name: "environment", title: "Env\u{200F}ironment", type: .string)])))
         let prompt = ElicitationPolicy().prompt(for: request, requestingServer: "build-agent")
         XCTAssertEqual(prompt.message, "Approve the txt.exe upload")
