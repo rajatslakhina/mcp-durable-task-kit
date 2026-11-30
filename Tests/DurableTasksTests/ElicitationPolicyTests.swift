@@ -26,6 +26,8 @@ final class ElicitationPolicyTests: XCTestCase {
             "socialSecurityNumber", "cardNumber", "creditCard", "passkey", "authorizationCode", "recoveryPhrase",
             "ＰＩＮ", "𝐏𝐀𝐒𝐒𝐖𝐎𝐑𝐃", "apikey", "APIKEY", "Apikey", "cardnumber", "onetimecode", "smscode",
             "socialsecuritynumber", "newpassword", "userpassword", "pincode", "accesstokens",
+            "apiKeys", "APIKeys", "api_keys", "API keys", "privateKeys", "backupCodes", "recovery codes", "cardNumbers",
+            "creditCards", "oneTimeCodes", "PINs", "OTPs", "SSNs", "cvvs", "pins",
         ]
         for name in names {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
@@ -51,6 +53,12 @@ final class ElicitationPolicyTests: XCTestCase {
         // A long term inside a longer word counts too, so "tokenizer" is refused as well.
         let inside = ElicitationPolicy().evaluate(form([FieldSchema(name: "tokenizer", type: .string)]))
         XCTAssertEqual(refusedFields(inside), ["tokenizer"])
+        // The message is scanned too, so a message that merely mentions tokens refuses every
+        // free-text field in the form. Deliberate, and documented in the README.
+        let mentionsTokens = ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: "How many output tokens should the summary use?",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "limit", type: .integer)])))
+        XCTAssertEqual(ElicitationPolicy().evaluate(mentionsTokens), .refused([.freeTextUnderCredentialMessage("limit")]))
     }
 
     func testPasswordFormatAndCredentialTitlesAreRefusedEvenWithAnInnocentName() {
@@ -145,6 +153,10 @@ final class ElicitationPolicyTests: XCTestCase {
             requestId: "r", serverName: "build-agent", message: "Enter your apikey",
             mode: .form(FormSchema(fields: [FieldSchema(name: "value", type: .string)])))
         XCTAssertEqual(policy.evaluate(runTogether), .refused([.freeTextUnderCredentialMessage("value")]))
+        let plural = ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: "Enter your API keys",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "value", type: .string)])))
+        XCTAssertEqual(policy.evaluate(plural), .refused([.freeTextUnderCredentialMessage("value")]))
 
         // An ordinary message leaves free text alone.
         guard case .form = policy.evaluate(form([FieldSchema(name: "value", type: .string)])) else {
@@ -256,6 +268,9 @@ final class ElicitationPolicyTests: XCTestCase {
         XCTAssertEqual(ElicitationPolicy.words(in: "cvv2"), ["cvv", "2"])
         XCTAssertEqual(ElicitationPolicy.words(in: "2fa"), ["2fa"])
         XCTAssertEqual(ElicitationPolicy.words(in: "oneTimeCode"), ["one", "time", "code"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "PINs"), ["pins"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "APIKeys"), ["api", "keys"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "PINsCount"), ["pins", "count"])
         XCTAssertEqual(ElicitationPolicy.words(in: ""), [])
         XCTAssertEqual(ElicitationPolicy.words(in: "--"), [])
     }

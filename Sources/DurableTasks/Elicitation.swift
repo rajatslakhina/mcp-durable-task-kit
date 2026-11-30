@@ -448,20 +448,27 @@ public struct ElicitationPolicy: Sendable, Equatable {
         let prepared = cleaned.precomposedStringWithCompatibilityMapping
         let words = words(in: prepared)
         for word in words {
-            // Short words (`pin`, `pass`, `otp`) count only on their own, or `spinner` and
-            // `passport` would be refused.
-            if credentialWords.contains(word) { return true }
-            // Every listed phrase and long, specific term counts anywhere inside a word, so
-            // run-together `apikey` and `smscode` count like `apiKey`, and so does `newpassword`.
-            if containedCredentialTerms.contains(where: { word.contains($0) }) { return true }
+            // Short words (`pin`, `pass`, `otp`) count only on their own (or as a plural:
+            // `pins`, `otps`), or `spinner` and `passport` would be refused.
+            if credentialWords.contains(word) || credentialWords.contains(singular(word)) { return true }
         }
-        for length in 2...3 where words.count >= length {
+        // Every listed phrase and long, specific term counts anywhere inside one word or a run
+        // of two or three adjacent words, so `apikey`, `apiKeys`, "API keys", `backupCodes` and
+        // `newpassword` all count. Plurals are covered because the terms are singular prefixes.
+        for length in 1...3 where words.count >= length {
             for start in 0...(words.count - length) {
-                let phrase = words[start..<(start + length)].joined()
-                if credentialPhrases.contains(phrase) { return true }
+                let joined = words[start..<(start + length)].joined()
+                if containedCredentialTerms.contains(where: { joined.contains($0) }) { return true }
             }
         }
         return false
+    }
+
+    /// `pins` -> `pin`, `otps` -> `otp`. Only one trailing `s`, and only on words longer than
+    /// three letters, so `pass` and `ssn` are left alone.
+    static func singular(_ word: String) -> String {
+        guard word.count > 3, word.hasSuffix("s") else { return word }
+        return String(word.dropLast())
     }
 
     static func words(in text: String) -> [String] {
@@ -477,11 +484,15 @@ public struct ElicitationPolicy: Sendable, Equatable {
             if !current.isEmpty, index > characters.startIndex {
                 let previous = characters[index - 1]
                 let nextIsLower = index + 1 < characters.endIndex && characters[index + 1].isLowercase
+                // `PINs`, `OTPs`: a single lowercase `s` that ends the word is a plural of the
+                // capital run, not the start of a new word.
+                let nextIsPluralS = index + 1 < characters.endIndex && characters[index + 1] == "s"
+                    && (index + 2 >= characters.endIndex || !characters[index + 2].isLowercase)
                 // A new word starts at `aB` (camelCase), at the last capital of a run followed
                 // by lowercase (`OTPCode` -> `otp`, `code`), and where digits follow letters
                 // (`cvv2` -> `cvv`, `2`; `2fa` stays whole).
                 let camel = character.isUppercase
-                    && (previous.isLowercase || previous.isNumber || (previous.isUppercase && nextIsLower))
+                    && (previous.isLowercase || previous.isNumber || (previous.isUppercase && nextIsLower && !nextIsPluralS))
                 let letterToDigit = character.isNumber && previous.isLetter
                 if camel || letterToDigit {
                     words.append(current.lowercased())
