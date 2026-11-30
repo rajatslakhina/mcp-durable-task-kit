@@ -89,6 +89,9 @@ final class RobustnessTests: XCTestCase {
             transport: ScriptedTaskServer(scripts: ["migrate": []]), store: FileTaskStore(url: url), clock: ManualTaskClock())
 
         await registry.restore()
+        let quarantinedPath = await registry.quarantinedStorePath()
+        let quarantined = try XCTUnwrap(quarantinedPath)
+        XCTAssertEqual(try String(contentsOfFile: quarantined, encoding: .utf8), "garbage")
         let started = try await registry.start(tool: "migrate", serverName: "build-agent")
 
         XCTAssertEqual(try FileTaskStore(url: url).load().map(\.localId), [started.localId])
@@ -220,6 +223,70 @@ final class RobustnessTests: XCTestCase {
 
         let dueAfter = await harness.registry.nextDueInMs()
         XCTAssertEqual(dueAfter, PollPolicy.defaultIntervalMs)
+    }
+
+    func testAQuestionStaysAnswerableWhileTheOutcomeIsUnknown() async throws {
+        let server = ScriptedTaskServer(scripts: ["migrate": [.needsInput(approvalRequest()), .complete("migrated")]])
+        let harness = Harness(transport: server)
+        let started = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+        await harness.tick()
+        await server.setReachable(false)
+        for _ in 0..<5 { await harness.tick(60_000) }
+        let offline = await harness.registry.record(started.localId)
+        XCTAssertEqual(offline?.phase, .outcomeUnknown)
+        XCTAssertNotNil(offline?.pendingInput, "the question is still on screen")
+
+        try await harness.registry.answer(started.localId, with: .accept(["environment": .string("staging")]))
+        let queued = await harness.registry.record(started.localId)
+        XCTAssertEqual(queued?.pendingAnswer?.requestId, "req-1")
+        XCTAssertEqual(queued?.phase, .outcomeUnknown, "answering does not invent contact with the server")
+
+        await server.setReachable(true)
+        await harness.tick(60_000)
+        let accepted = await server.acceptedAnswers
+        XCTAssertEqual(accepted.count, 1)
+    }
+
+    func testAQuestionWithAnOversizedRequestIdIsNotStoredOrShown() async throws {
+        var request = approvalRequest()
+        request.requestId = String(repeating: "x", count: ElicitationRequest.maxRequestIdLength + 1)
+        let transport = QueueTransport()
+        await transport.queue(
+            submits: [.success(ServerTaskSnapshot(taskId: "T1", status: .working))],
+            statuses: [.success(ServerTaskSnapshot(taskId: "T1", status: .inputRequired, inputRequest: request))])
+        let harness = Harness(transport: transport)
+        let started = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+        await harness.tick()
+
+        let record = await harness.registry.record(started.localId)
+        XCTAssertNil(record?.pendingInput)
+        XCTAssertEqual(record?.phase, .remote(.working))
+    }
+
+    func testADismissalOrPruneThatCannotBeSavedIsUndone() async throws {
+        let transport = QueueTransport()
+        await transport.queue(
+            submits: [.success(ServerTaskSnapshot(taskId: "T1", status: .completed))],
+            cancels: [])
+        let harness = Harness(transport: transport, policy: PollPolicy(maxRecords: 1))
+        let started = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+
+        harness.store.failNextSaves(1)
+        let dismissed = await harness.registry.dismiss(started.localId)
+        XCTAssertFalse(dismissed)
+        let kept = await harness.registry.record(started.localId)
+        XCTAssertNotNil(kept, "memory and disk disagree: the dismissal would undo itself on relaunch")
+
+        // Making room for a new task prunes the finished one; if that cannot be saved, it stays.
+        harness.store.failNextSaves(1)
+        do {
+            _ = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+            XCTFail("the cap is still full because the prune could not be saved")
+        } catch {
+            XCTAssertEqual(error as? RegistryError, .capacityExceeded(1))
+        }
+        let stillThere = await harness.registry.record(started.localId)
+        XCTAssertNotNil(stillThere)
     }
 
     func testTheRegistryEvaluatesQuestionsAgainstTheServerItStartedTheTaskWith() async throws {

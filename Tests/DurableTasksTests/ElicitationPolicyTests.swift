@@ -22,7 +22,7 @@ final class ElicitationPolicyTests: XCTestCase {
         let names = [
             "password", "apiKey", "api_key", "API-Key", "accessToken", "OTPCode", "pinCode",
             "clientSecret", "seed phrase", "privateKey", "cardCVV", "oneTimeCode", "verificationCode",
-            "smsCode", "securityCode", "accessKey", "licenseKey", "pwd", "pass", "cvv2",
+            "smsCode", "securityCode", "accessKey", "licenseKey", "pwd", "pass", "cvv2", "2FA", "2FACode", "2fa",
         ]
         for name in names {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
@@ -131,6 +131,11 @@ final class ElicitationPolicyTests: XCTestCase {
             ])))
         guard case .form = policy.evaluate(choice) else { return XCTFail("choices are not credentials") }
 
+        let twoFactor = ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: "Enter your 2FA code",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "value", type: .string)])))
+        XCTAssertEqual(policy.evaluate(twoFactor), .refused([.freeTextUnderCredentialMessage("value")]))
+
         // An ordinary message leaves free text alone.
         guard case .form = policy.evaluate(form([FieldSchema(name: "value", type: .string)])) else {
             return XCTFail("free text under an ordinary message is fine")
@@ -147,6 +152,41 @@ final class ElicitationPolicyTests: XCTestCase {
             .refused([.malformedForm("env.enum contains control characters")]))
         XCTAssertFalse(ElicitationRefusal.credentialField("pin\u{202E}").description.unicodeScalars.contains("\u{202E}"))
         XCTAssertFalse(ElicitationRefusal.hostNotAllowed("a\u{202E}.example").description.unicodeScalars.contains("\u{202E}"))
+    }
+
+    func testServerSuppliedTextIsCapped() {
+        let policy = ElicitationPolicy()
+        let longTitle = form([FieldSchema(name: "env", title: String(repeating: "t", count: 201), type: .string)])
+        XCTAssertEqual(policy.evaluate(longTitle), .refused([.malformedForm("env.title is too long")]))
+        let manyChoices = form([FieldSchema(name: "env", type: .string, enumValues: (0...100).map { "v\($0)" })])
+        XCTAssertEqual(policy.evaluate(manyChoices), .refused([.malformedForm("env.enum has too many values")]))
+        let longChoice = form([FieldSchema(name: "env", type: .string, enumValues: [String(repeating: "v", count: 201)])])
+        XCTAssertEqual(policy.evaluate(longChoice), .refused([.malformedForm("env.enum has a value that is too long")]))
+
+        // What is stored is bounded, and an oversized form stays refused rather than cut to fit.
+        let huge = ElicitationRequest(
+            requestId: "r", serverName: String(repeating: "s", count: 5_000), message: String(repeating: "m", count: 10_000),
+            mode: .form(FormSchema(fields: [FieldSchema(name: "env", type: .string, enumValues: (0..<500).map { "v\($0)" })])))
+        let stored = huge.boundedForStorage()
+        XCTAssertEqual(stored.message.count, 4_000)
+        XCTAssertEqual(stored.serverName.count, 200)
+        guard case let .form(schema) = stored.mode else { return XCTFail("expected a form") }
+        XCTAssertEqual(schema.fields.first?.enumValues?.count, FormSchema.maxEnumValues + 1)
+        XCTAssertEqual(policy.evaluate(stored), .refused([.malformedForm("env.enum has too many values")]))
+    }
+
+    func testOnlyPlainASCIIHostsAreOffered() {
+        XCTAssertEqual(link("https://a%E2%80%AEb.example/"), .refused([.malformedURL]))
+        guard case let .link(_, host) = link("https://xn--pple-43d.com/consent") else {
+            return XCTFail("a punycode host is plain ASCII and is offered as-is")
+        }
+        XCTAssertEqual(host, "xn--pple-43d.com", "the lookalike shows as punycode, not as apple.com")
+        // A raw Cyrillic "a" either fails or is shown in punycode: never as a Latin lookalike.
+        switch link("https://\u{0430}pple.com/") {
+        case let .link(_, shown): XCTAssertTrue(shown.unicodeScalars.allSatisfy(\.isASCII), shown)
+        case .refused: break
+        case .form: XCTFail("a link cannot become a form")
+        }
     }
 
     func testControlAndBidiOverrideCharactersAreStrippedFromWhatIsShown() {

@@ -112,8 +112,10 @@ public struct PushHint: Equatable, Sendable {
 }
 
 /// Milliseconds since 1970. A wall clock, on purpose: a task outlives the process and can
-/// outlive a reboot, and a monotonic clock restarts at boot. The registry tolerates the
-/// clock jumping backwards (elapsed time is never treated as negative).
+/// outlive a reboot, and a monotonic clock restarts at boot. The cost: a jump moves the
+/// registry's deadlines. Jumping backwards delays the unknown threshold and TTL expiry by the
+/// size of the jump (elapsed time never goes negative, so nothing traps); jumping forwards,
+/// such as the user changing the date, can expire live tasks early.
 public protocol TaskClock: Sendable {
     func nowMs() -> Int64
 }

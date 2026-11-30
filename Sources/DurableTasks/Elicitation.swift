@@ -21,6 +21,41 @@ public struct ElicitationRequest: Codable, Sendable, Equatable {
         self.message = message
         self.mode = mode
     }
+
+    /// Longer request ids are not stored or answered (they are sent back verbatim).
+    public static let maxRequestIdLength = 256
+    static let storedMessageLimit = 4_000
+    static let storedNameLimit = 200
+
+    /// A copy safe to persist: server-supplied text is capped. Strings that are sent back to the
+    /// server (field names, enum values) are cut just past their policy limit rather than to
+    /// it, so an oversized form is still refused by `ElicitationPolicy`, never silently changed.
+    func boundedForStorage() -> ElicitationRequest {
+        var copy = self
+        copy.serverName = String(serverName.prefix(Self.storedNameLimit))
+        copy.message = String(message.prefix(Self.storedMessageLimit))
+        switch mode {
+        case let .form(schema):
+            let fields = schema.fields.prefix(FormSchema.maxFields + 1).map { field -> FieldSchema in
+                var bounded = field
+                bounded.name = String(field.name.prefix(FormSchema.maxFieldNameLength + 1))
+                bounded.title = field.title.map { String($0.prefix(FormSchema.maxTitleLength + 1)) }
+                bounded.format = field.format.map { String($0.prefix(64)) }
+                bounded.enumValues = field.enumValues.map { values in
+                    values.prefix(FormSchema.maxEnumValues + 1).map { String($0.prefix(FormSchema.maxEnumValueLength + 1)) }
+                }
+                return bounded
+            }
+            let required = schema.required.prefix(FormSchema.maxFields + 1).map {
+                String($0.prefix(FormSchema.maxFieldNameLength + 1))
+            }
+            copy.mode = .form(FormSchema(fields: Array(fields), required: Array(required)))
+        case let .url(raw):
+            // One past the default policy limit, so it is still refused rather than cut down.
+            copy.mode = .url(String(raw.prefix(4_001)))
+        }
+        return copy
+    }
 }
 
 public enum FieldType: String, Codable, Sendable {
@@ -68,6 +103,9 @@ public enum SchemaError: Error, Equatable, Sendable {
 public struct FormSchema: Codable, Sendable, Equatable {
     public static let maxFields = 32
     public static let maxFieldNameLength = 64
+    public static let maxTitleLength = 200
+    public static let maxEnumValues = 100
+    public static let maxEnumValueLength = 200
 
     public var fields: [FieldSchema]
     public var required: [String]
@@ -242,7 +280,7 @@ public struct ElicitationPolicy: Sendable, Equatable {
     static let credentialPhrases: Set<String> = [
         "apikey", "privatekey", "accesskey", "secretkey", "signingkey", "licensekey", "authkey",
         "securitycode", "verificationcode", "smscode", "authcode", "recoverycode", "backupcode",
-        "resetcode", "onetimecode", "onetimepassword",
+        "resetcode", "onetimecode", "onetimepassword", "2fa",
     ]
 
     /// Evaluates a request. Pass the server name the client started the task with as
@@ -340,6 +378,13 @@ public struct ElicitationPolicy: Sendable, Equatable {
             }
             guard seen.insert(field.name).inserted else { return "duplicate field \(field.name)" }
             guard clean(field.name) == field.name else { return "a field name contains control characters" }
+            if let title = field.title, title.count > FormSchema.maxTitleLength { return "\(field.name).title is too long" }
+            if let values = field.enumValues {
+                guard values.count <= FormSchema.maxEnumValues else { return "\(field.name).enum has too many values" }
+                guard values.allSatisfy({ $0.count <= FormSchema.maxEnumValueLength }) else {
+                    return "\(field.name).enum has a value that is too long"
+                }
+            }
             if let values = field.enumValues, values.contains(where: { clean($0) != $0 }) {
                 return "\(field.name).enum contains control characters"
             }
@@ -361,10 +406,23 @@ public struct ElicitationPolicy: Sendable, Equatable {
         }
         guard let scheme = components.scheme?.lowercased(), !scheme.isEmpty else { return .refused([.malformedURL]) }
         guard scheme == "https" else { return .refused([.insecureURL(scheme: scheme)]) }
-        guard let host = components.host?.lowercased(), !host.isEmpty else { return .refused([.malformedURL]) }
+        // The host as it goes on the wire: an internationalized name in punycode (`xn--…`), so a
+        // lookalike letter shows up as `xn--` instead of passing for Latin. Anything else that
+        // is not ASCII letters, digits, '-' or '.' (a percent-encoded host, which could carry a
+        // bidi override) is refused.
+        guard let host = components.encodedHost?.lowercased(), !host.isEmpty,
+              host.unicodeScalars.allSatisfy(Self.isPlainHostScalar)
+        else { return .refused([.malformedURL]) }
         guard components.user == nil, components.password == nil else { return .refused([.urlHasCredentials]) }
         if let allowedURLHosts, !allowedURLHosts.contains(host) { return .refused([.hostNotAllowed(host)]) }
         return .link(url, host: host)
+    }
+
+    static func isPlainHostScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar {
+        case "a"..."z", "0"..."9", "-", ".": return true
+        default: return false
+        }
     }
 
     /// Splits `apiKey`, `api_key`, `API-Key`, `api key` and `cvv2` into words, then checks

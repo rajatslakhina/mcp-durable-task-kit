@@ -1,7 +1,8 @@
 import Foundation
 
-/// Where task records live between launches. The registry writes the whole set after every
-/// change (it is capped by `PollPolicy.maxRecords`, so a write is a few kilobytes).
+/// Where task records live between launches. The registry writes the whole set when a record
+/// changes. The set is capped by `PollPolicy.maxRecords`, and the server-supplied text inside
+/// each record (summary, question, choices) is capped too, so a write stays bounded.
 public protocol TaskStore: Sendable {
     func load() throws -> [TaskRecord]
     func save(_ records: [TaskRecord]) throws

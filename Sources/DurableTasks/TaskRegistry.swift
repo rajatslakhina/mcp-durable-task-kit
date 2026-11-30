@@ -120,6 +120,7 @@ public actor TaskRegistry {
     /// later `restore()` succeeds, so an unreadable or newer file is never overwritten.
     private var storeWritable = true
     private var hasRestored = false
+    private var quarantinedPath: String?
     private var unavailableReason: String?
     /// Last-contact time as of the last write, per task, to throttle contact-only writes.
     private var persistedContactMs: [String: Int64] = [:]
@@ -159,6 +160,7 @@ public actor TaskRegistry {
             // Writing a fresh store is safe only if the unreadable file was moved aside.
             let movedAside = quarantinedTo != nil
             storeWritable = movedAside
+            quarantinedPath = quarantinedTo
             unavailableReason = movedAside ? nil : "corrupt store could not be moved aside"
             emit(.storeUnreadable("corrupt; moved to \(quarantinedTo ?? "nowhere")"), "")
             return 0
@@ -191,6 +193,13 @@ public actor TaskRegistry {
         pruneTerminalRecords(keepingRoomForNew: false)
         emit(.restored(count: count), "")
         return count
+    }
+
+    /// Where the last `restore()` moved a corrupt store, if it did. The tasks in that file are
+    /// not resumed: their server jobs may still be running. An app that cares can read the
+    /// file and reconcile each task by its `localId` (the idempotency key) with `find`.
+    public func quarantinedStorePath() -> String? {
+        quarantinedPath
     }
 
     /// Whether the registry may write its store.
@@ -282,7 +291,10 @@ public actor TaskRegistry {
     /// The answer goes into the record's outbox and is saved before it is sent.
     public func answer(_ localId: String, with answer: ElicitationAnswer) async throws {
         guard var current = records[localId] else { throw RegistryError.unknownTask }
-        guard current.phase == .remote(.inputRequired), let request = current.pendingInput, current.taskId != nil else {
+        // A question stays answerable while the task is `.outcomeUnknown` (offline past the
+        // threshold): that is exactly when the outbox earns its keep.
+        let answerablePhase = current.phase == .remote(.inputRequired) || current.phase == .outcomeUnknown
+        guard answerablePhase, let request = current.pendingInput, current.taskId != nil else {
             throw RegistryError.notAwaitingInput
         }
         let allowed = Self.permits(answer, under: elicitationPolicy.evaluate(request, requestingServer: current.serverName))
@@ -293,7 +305,7 @@ public actor TaskRegistry {
         current.rememberAnswered(request.requestId)
         current.pendingInput = nil
         let old = current.phase
-        current.phase = .remote(.working)
+        if old == .remote(.inputRequired) { current.phase = .remote(.working) }
         records[localId] = current
         // Outbox: the answer is on disk before it is sent. If it cannot be saved, nothing is
         // sent and the question stays on screen.
@@ -303,7 +315,7 @@ public actor TaskRegistry {
             throw RegistryError.persistenceUnavailable
         }
         emit(.answerQueued(requestId: request.requestId), localId)
-        emit(.phaseChanged(from: old, to: current.phase), localId)
+        if old != current.phase { emit(.phaseChanged(from: old, to: current.phase), localId) }
         dueAtMs[localId] = clock.nowMs()
         await poll(localId)
     }
@@ -331,7 +343,13 @@ public actor TaskRegistry {
     public func dismiss(_ localId: String) -> Bool {
         guard let current = records[localId], current.phase.isTerminal else { return false }
         forget(localId)
-        _ = persist()
+        let saved = persist()
+        guard saved else {
+            // Keep memory and disk in agreement: a dismissal that is not on disk would undo
+            // itself at the next launch.
+            records[localId] = current
+            return false
+        }
         return true
     }
 
@@ -562,11 +580,13 @@ public actor TaskRegistry {
         var next = TaskPhase.remote(snapshot.status)
         var question: ElicitationRequest?
         if snapshot.status == .inputRequired {
-            if let request = snapshot.inputRequest, !current.answeredRequestIds.contains(request.requestId) {
-                question = request
+            if let request = snapshot.inputRequest, !current.answeredRequestIds.contains(request.requestId),
+               request.requestId.count <= ElicitationRequest.maxRequestIdLength {
+                question = request.boundedForStorage()
             } else {
-                // Already answered (the server has not caught up yet) or nothing attached to
-                // ask: keep waiting rather than put an old question back on screen.
+                // Already answered (the server has not caught up yet), nothing attached to ask,
+                // or a request id too long to store and send back: keep waiting rather than
+                // put an old or unusable question on screen.
                 next = .remote(.working)
             }
         }
@@ -633,14 +653,20 @@ public actor TaskRegistry {
         let finished = records.values
             .filter { $0.phase.isTerminal }
             .sorted { ($0.createdAtMs, $0.localId) < ($1.createdAtMs, $1.localId) }
-        var pruned = false
+        var removed: [TaskRecord] = []
         for record in finished where excess > 0 {
             forget(record.localId)
-            emit(.pruned, record.localId)
+            removed.append(record)
             excess -= 1
-            pruned = true
         }
-        if pruned { _ = persist() }
+        guard !removed.isEmpty else { return }
+        let saved = persist()
+        guard saved else {
+            // Put them back: pruning that is not on disk would undo itself at the next launch.
+            for record in removed { records[record.localId] = record }
+            return
+        }
+        for record in removed { emit(.pruned, record.localId) }
     }
 
     private func forget(_ localId: String) {
