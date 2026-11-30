@@ -183,6 +183,17 @@ public actor TaskRegistry {
             record.pollIntervalMs = PollPolicy.clampInterval(record.pollIntervalMs)
             record.consecutiveFailures = max(0, record.consecutiveFailures)
             record.resubmits = max(0, record.resubmits)
+            // An edited or older file gets the same caps as live responses.
+            if let summary = record.summary { record.summary = String(summary.prefix(TaskRecord.summaryLimit)) }
+            if let question = record.pendingInput {
+                record.pendingInput = question.requestId.count <= ElicitationRequest.maxRequestIdLength
+                    ? boundedQuestion(question) : nil
+            }
+            if let taskId = record.taskId, taskId.isEmpty || taskId.count > PushHint.maxTaskIdLength {
+                record.phase = .lost
+                record.pendingInput = nil
+                record.pendingAnswer = nil
+            }
             let overflow = record.answeredRequestIds.count - TaskRecord.answeredHistoryLimit
             if overflow > 0 { record.answeredRequestIds.removeFirst(overflow) }
             records[record.localId] = record
@@ -195,11 +206,20 @@ public actor TaskRegistry {
         return count
     }
 
-    /// Where the last `restore()` moved a corrupt store, if it did. The tasks in that file are
+    /// Where a `restore()` in this process last moved a corrupt store, if one did (a later
+    /// successful `restore()` does not clear it). The tasks in that file are
     /// not resumed: their server jobs may still be running. An app that cares can read the
     /// file and reconcile each task by its `localId` (the idempotency key) with `find`.
     public func quarantinedStorePath() -> String? {
         quarantinedPath
+    }
+
+    /// A question capped for storage, with limits one past what the policy accepts, so an
+    /// oversized request is still refused rather than cut down to something acceptable.
+    private func boundedQuestion(_ request: ElicitationRequest) -> ElicitationRequest {
+        let urlLimit = Saturating.increment(elicitationPolicy.maxURLLength)
+        let messageLimit = max(ElicitationRequest.storedMessageLimit, Saturating.increment(elicitationPolicy.maxMessageLength))
+        return request.boundedForStorage(urlLimit: urlLimit, messageLimit: messageLimit)
     }
 
     /// Whether the registry may write its store.
@@ -558,6 +578,13 @@ public actor TaskRegistry {
             emit(.staleResponseDropped, localId)
             return
         }
+        // The id is stored, sent back on every call and must fit a push hint; an empty or
+        // oversized one is treated as a bad exchange rather than stored.
+        let usableTaskId = !snapshot.taskId.isEmpty && snapshot.taskId.count <= PushHint.maxTaskIdLength
+        guard usableTaskId else {
+            handleFailure(TransportError.rejected("unusable task id"), for: localId, duringSubmit: current.taskId == nil)
+            return
+        }
         lastAppliedIssue[localId] = issue
         let now = clock.nowMs()
         if current.taskId == nil {
@@ -582,7 +609,7 @@ public actor TaskRegistry {
         if snapshot.status == .inputRequired {
             if let request = snapshot.inputRequest, !current.answeredRequestIds.contains(request.requestId),
                request.requestId.count <= ElicitationRequest.maxRequestIdLength {
-                question = request.boundedForStorage()
+                question = boundedQuestion(request)
             } else {
                 // Already answered (the server has not caught up yet), nothing attached to ask,
                 // or a request id too long to store and send back: keep waiting rather than

@@ -154,6 +154,14 @@ final class ElicitationPolicyTests: XCTestCase {
         XCTAssertFalse(ElicitationRefusal.hostNotAllowed("a\u{202E}.example").description.unicodeScalars.contains("\u{202E}"))
     }
 
+    func testInvisibleCharactersCannotSplitACredentialWordInATitle() {
+        let policy = ElicitationPolicy()
+        for title in ["P\u{200B}IN", "Se\u{2060}cret", "To\u{200D}ken"] {
+            let verdict = policy.evaluate(form([FieldSchema(name: "value", title: title, type: .string)]))
+            XCTAssertEqual(refusedFields(verdict), ["value"], "title \(title.debugDescription) should be refused")
+        }
+    }
+
     func testServerSuppliedTextIsCapped() {
         let policy = ElicitationPolicy()
         let longTitle = form([FieldSchema(name: "env", title: String(repeating: "t", count: 201), type: .string)])

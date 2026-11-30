@@ -30,10 +30,15 @@ public struct ElicitationRequest: Codable, Sendable, Equatable {
     /// A copy safe to persist: server-supplied text is capped. Strings that are sent back to the
     /// server (field names, enum values) are cut just past their policy limit rather than to
     /// it, so an oversized form is still refused by `ElicitationPolicy`, never silently changed.
-    func boundedForStorage() -> ElicitationRequest {
+    /// - Parameters:
+    ///   - urlLimit: one past the policy's link limit, so an oversized link stays refused
+    ///     instead of being cut down to a different, acceptable URL.
+    ///   - messageLimit: at least one past the policy's display limit, so the "…" marker
+    ///     still appears when a message was longer than what is shown.
+    func boundedForStorage(urlLimit: Int = 4_001, messageLimit: Int = storedMessageLimit) -> ElicitationRequest {
         var copy = self
         copy.serverName = String(serverName.prefix(Self.storedNameLimit))
-        copy.message = String(message.prefix(Self.storedMessageLimit))
+        copy.message = String(message.prefix(max(0, messageLimit)))
         switch mode {
         case let .form(schema):
             let fields = schema.fields.prefix(FormSchema.maxFields + 1).map { field -> FieldSchema in
@@ -51,8 +56,7 @@ public struct ElicitationRequest: Codable, Sendable, Equatable {
             }
             copy.mode = .form(FormSchema(fields: Array(fields), required: Array(required)))
         case let .url(raw):
-            // One past the default policy limit, so it is still refused rather than cut down.
-            copy.mode = .url(String(raw.prefix(4_001)))
+            copy.mode = .url(String(raw.prefix(max(0, urlLimit))))
         }
         return copy
     }
@@ -329,7 +333,7 @@ public struct ElicitationPolicy: Sendable, Equatable {
         var refusals: [ElicitationRefusal] = []
         for field in schema.fields {
             let isPasswordFormat = field.format?.lowercased() == "password"
-            if isPasswordFormat || Self.looksLikeCredential(field.name) || Self.looksLikeCredential(field.title ?? "") {
+            if isPasswordFormat || Self.looksLikeCredential(field.name) || Self.looksLikeCredential(Self.clean(field.title ?? "")) {
                 refusals.append(.credentialField(field.name))
             }
         }

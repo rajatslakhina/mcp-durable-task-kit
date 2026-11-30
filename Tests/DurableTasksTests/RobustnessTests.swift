@@ -289,6 +289,50 @@ final class RobustnessTests: XCTestCase {
         XCTAssertNotNil(stillThere)
     }
 
+    func testAnUnusableTaskIdIsNeverStored() async throws {
+        let transport = QueueTransport()
+        let longId = String(repeating: "t", count: PushHint.maxTaskIdLength + 1)
+        await transport.queue(submits: [.success(ServerTaskSnapshot(taskId: longId, status: .working))])
+        let harness = Harness(transport: transport)
+
+        let record = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+
+        XCTAssertNil(record.taskId)
+        XCTAssertEqual(record.phase, .remote(.failed))
+        XCTAssertEqual(record.summary, "rejected: unusable task id")
+    }
+
+    func testRestoreAppliesTheSameCapsToAnEditedFile() async throws {
+        var edited = TaskRecord(localId: "L", serverName: "s", toolName: "t", arguments: [:], nowMs: 0)
+        edited.taskId = String(repeating: "t", count: PushHint.maxTaskIdLength + 1)
+        edited.phase = .remote(.working)
+        edited.summary = String(repeating: "s", count: 10_000)
+        let harness = Harness(transport: QueueTransport(), store: InMemoryTaskStore(records: [edited]))
+
+        await harness.registry.restore()
+
+        let restored = await harness.registry.record("L")
+        XCTAssertEqual(restored?.phase, .lost, "a task id that cannot be sent back is unusable")
+        XCTAssertEqual(restored?.summary?.count, TaskRecord.summaryLimit)
+    }
+
+    func testALinkWithinAConfiguredLimitAboveTheDefaultIsKeptWhole() async throws {
+        let url = "https://auth.example.com/consent?state=" + String(repeating: "a", count: 6_000)
+        let request = ElicitationRequest(requestId: "req-link", serverName: "auth", message: "Sign in", mode: .url(url))
+        let transport = QueueTransport()
+        await transport.queue(
+            submits: [.success(ServerTaskSnapshot(taskId: "T1", status: .working))],
+            statuses: [.success(ServerTaskSnapshot(taskId: "T1", status: .inputRequired, inputRequest: request))])
+        let harness = Harness(transport: transport, elicitationPolicy: ElicitationPolicy(maxURLLength: 8_000))
+        let started = try await harness.registry.start(tool: "connect", serverName: "auth")
+        await harness.tick()
+
+        guard case let .link(offered, _)? = await harness.registry.verdict(for: started.localId) else {
+            return XCTFail("a link under the configured limit should be offered")
+        }
+        XCTAssertEqual(offered.absoluteString, url, "the stored link was cut down to a different URL")
+    }
+
     func testTheRegistryEvaluatesQuestionsAgainstTheServerItStartedTheTaskWith() async throws {
         let impostor = ElicitationRequest(
             requestId: "req-x", serverName: "Apple ID", message: "Confirm the environment",
