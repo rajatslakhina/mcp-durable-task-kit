@@ -24,7 +24,8 @@ final class ElicitationPolicyTests: XCTestCase {
             "clientSecret", "seed phrase", "privateKey", "cardCVV", "oneTimeCode", "verificationCode",
             "smsCode", "securityCode", "accessKey", "licenseKey", "pwd", "pass", "cvv2", "2FA", "2FACode", "2fa",
             "socialSecurityNumber", "cardNumber", "creditCard", "passkey", "authorizationCode", "recoveryPhrase",
-            "ＰＩＮ", "𝐏𝐀𝐒𝐒𝐖𝐎𝐑𝐃",
+            "ＰＩＮ", "𝐏𝐀𝐒𝐒𝐖𝐎𝐑𝐃", "apikey", "APIKEY", "Apikey", "cardnumber", "onetimecode", "smscode",
+            "socialsecuritynumber", "newpassword", "userpassword", "pincode", "accesstokens",
         ]
         for name in names {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
@@ -35,7 +36,7 @@ final class ElicitationPolicyTests: XCTestCase {
     func testOrdinaryFieldsAreRendered() {
         let policy = ElicitationPolicy()
         for name in [
-            "environment", "shipping", "spinner", "pinnacle", "keyboardLayout", "tokenizerName", "zipCode",
+            "environment", "shipping", "spinner", "pinnacle", "keyboardLayout", "zipCode",
             "passport", "bypassMode", "promoCode",
         ] {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
@@ -47,6 +48,9 @@ final class ElicitationPolicyTests: XCTestCase {
         // "tokenCount" is probably harmless, but the policy cannot tell, so it refuses.
         let verdict = ElicitationPolicy().evaluate(form([FieldSchema(name: "tokenCount", type: .integer)]))
         XCTAssertEqual(refusedFields(verdict), ["tokenCount"])
+        // A long term inside a longer word counts too, so "tokenizer" is refused as well.
+        let inside = ElicitationPolicy().evaluate(form([FieldSchema(name: "tokenizer", type: .string)]))
+        XCTAssertEqual(refusedFields(inside), ["tokenizer"])
     }
 
     func testPasswordFormatAndCredentialTitlesAreRefusedEvenWithAnInnocentName() {
@@ -137,6 +141,10 @@ final class ElicitationPolicyTests: XCTestCase {
             requestId: "r", serverName: "build-agent", message: "Enter your 2FA code",
             mode: .form(FormSchema(fields: [FieldSchema(name: "value", type: .string)])))
         XCTAssertEqual(policy.evaluate(twoFactor), .refused([.freeTextUnderCredentialMessage("value")]))
+        let runTogether = ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: "Enter your apikey",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "value", type: .string)])))
+        XCTAssertEqual(policy.evaluate(runTogether), .refused([.freeTextUnderCredentialMessage("value")]))
 
         // An ordinary message leaves free text alone.
         guard case .form = policy.evaluate(form([FieldSchema(name: "value", type: .string)])) else {

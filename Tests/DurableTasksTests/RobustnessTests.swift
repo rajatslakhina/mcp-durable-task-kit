@@ -283,7 +283,7 @@ final class RobustnessTests: XCTestCase {
             _ = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
             XCTFail("the cap is still full because the prune could not be saved")
         } catch {
-            XCTAssertEqual(error as? RegistryError, .capacityExceeded(1))
+            XCTAssertEqual(error as? RegistryError, .persistenceUnavailable, "the store failed; the user has not hit a task limit")
         }
         let stillThere = await harness.registry.record(started.localId)
         XCTAssertNotNil(stillThere)
@@ -346,6 +346,28 @@ final class RobustnessTests: XCTestCase {
             return XCTFail("a link under the configured limit should be offered")
         }
         XCTAssertEqual(offered.absoluteString, url, "the stored link was cut down to a different URL")
+    }
+
+    func testAnAnswerGivenDuringAnInFlightPollGoesOutRightAfterIt() async throws {
+        let transport = AnswerRaceTransport()
+        let harness = Harness(transport: transport)
+        let started = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+        await harness.tick()                                      // status #1: the question arrives
+
+        harness.clock.advance(byMs: 1_000)
+        let poll = Task { await harness.registry.pollDueTasks() } // status #2 parks
+        await transport.waitUntilParked()
+        try await harness.registry.answer(started.localId, with: .accept(["environment": .string("staging")]))
+        let respondsWhileParked = await transport.respondCalls
+        XCTAssertEqual(respondsWhileParked, 0, "one exchange per task at a time")
+        await transport.release()
+        await poll.value
+
+        let due = await harness.registry.nextDueInMs()
+        XCTAssertEqual(due, 0, "the queued answer waited a whole poll interval")
+        await harness.registry.pollDueTasks()
+        let responds = await transport.respondCalls
+        XCTAssertEqual(responds, 1)
     }
 
     func testTheRegistryEvaluatesQuestionsAgainstTheServerItStartedTheTaskWith() async throws {

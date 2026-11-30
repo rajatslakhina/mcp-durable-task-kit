@@ -243,7 +243,10 @@ public actor TaskRegistry {
     /// is lost, the task stays `.submitting` and the next poll asks the server by key.
     public func start(tool: String, arguments: [String: String] = [:], serverName: String) async throws -> TaskRecord {
         restoreIfNeeded()
-        pruneTerminalRecords()
+        let prunedDurably = pruneTerminalRecords()
+        // If making room failed only because the store could not be written, say so: "too many
+        // tasks" would send the user looking for the wrong problem.
+        guard prunedDurably else { throw RegistryError.persistenceUnavailable }
         guard records.count < policy.maxRecords else { throw RegistryError.capacityExceeded(policy.maxRecords) }
         let localId = makeLocalId()
         guard records[localId] == nil else { throw RegistryError.duplicateLocalId }
@@ -628,7 +631,15 @@ public actor TaskRegistry {
         current.phase = next
         records[localId] = current
         if old != next { emit(.phaseChanged(from: old, to: next), localId) }
-        dueAtMs[localId] = next.isTerminal ? nil : Saturating.add(now, PollPolicy.clampInterval(current.pollIntervalMs))
+        if next.isTerminal {
+            dueAtMs[localId] = nil
+        } else if current.pendingAnswer != nil {
+            // An answer is waiting in the outbox (given while this exchange was in flight):
+            // send it now rather than a full interval later.
+            dueAtMs[localId] = now
+        } else {
+            dueAtMs[localId] = Saturating.add(now, PollPolicy.clampInterval(current.pollIntervalMs))
+        }
         var ignoringContact = current
         ignoringContact.lastContactMs = original.lastContactMs
         let contactAge = Saturating.subtract(now, persistedContactMs[localId] ?? .min)
@@ -679,9 +690,12 @@ public actor TaskRegistry {
 
     /// Drops the oldest finished records until the set fits the cap (with room for one more
     /// when `keepingRoomForNew`).
-    private func pruneTerminalRecords(keepingRoomForNew: Bool = true) {
+    /// - Returns: false only when finished records had to be pruned and that could not be
+    ///   saved (they are put back); true otherwise, including when nothing needed pruning.
+    @discardableResult
+    private func pruneTerminalRecords(keepingRoomForNew: Bool = true) -> Bool {
         var excess = records.count - policy.maxRecords + (keepingRoomForNew ? 1 : 0)
-        guard excess > 0 else { return }
+        guard excess > 0 else { return true }
         let finished = records.values
             .filter { $0.phase.isTerminal }
             .sorted { ($0.createdAtMs, $0.localId) < ($1.createdAtMs, $1.localId) }
@@ -691,14 +705,15 @@ public actor TaskRegistry {
             removed.append(record)
             excess -= 1
         }
-        guard !removed.isEmpty else { return }
+        guard !removed.isEmpty else { return true }
         let saved = persist()
         guard saved else {
             // Put them back: pruning that is not on disk would undo itself at the next launch.
             for record in removed { records[record.localId] = record }
-            return
+            return false
         }
         for record in removed { emit(.pruned, record.localId) }
+        return true
     }
 
     private func forget(_ localId: String) {

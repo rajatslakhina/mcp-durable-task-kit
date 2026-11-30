@@ -284,9 +284,14 @@ public struct ElicitationPolicy: Sendable, Equatable {
     static let credentialPhrases: Set<String> = [
         "apikey", "privatekey", "accesskey", "secretkey", "signingkey", "licensekey", "authkey",
         "securitycode", "verificationcode", "smscode", "authcode", "recoverycode", "backupcode",
-        "resetcode", "onetimecode", "onetimepassword", "2fa", "authorizationcode", "cardnumber",
+        "resetcode", "onetimecode", "onetimepassword", "2fa", "authorizationcode", "cardnumber", "pincode",
         "creditcard", "recoveryphrase", "socialsecuritynumber",
     ]
+
+    /// Terms long and specific enough to refuse even inside a longer word.
+    static let containedCredentialTerms: Set<String> = credentialPhrases.union([
+        "password", "passwd", "passcode", "passphrase", "secret", "token", "credential", "mnemonic", "passkey",
+    ])
 
     /// Evaluates a request. Pass the server name the client started the task with as
     /// `requestingServer`; the name inside the request is the server's own claim and is only
@@ -442,7 +447,14 @@ public struct ElicitationPolicy: Sendable, Equatable {
         let cleaned = clean(text)
         let prepared = cleaned.precomposedStringWithCompatibilityMapping
         let words = words(in: prepared)
-        if words.contains(where: credentialWords.contains) { return true }
+        for word in words {
+            // Short words (`pin`, `pass`, `otp`) count only on their own, or `spinner` and
+            // `passport` would be refused.
+            if credentialWords.contains(word) { return true }
+            // Every listed phrase and long, specific term counts anywhere inside a word, so
+            // run-together `apikey` and `smscode` count like `apiKey`, and so does `newpassword`.
+            if containedCredentialTerms.contains(where: { word.contains($0) }) { return true }
+        }
         for length in 2...3 where words.count >= length {
             for start in 0...(words.count - length) {
                 let phrase = words[start..<(start + length)].joined()

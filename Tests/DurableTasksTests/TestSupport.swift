@@ -246,3 +246,43 @@ actor SelectiveGateTransport: TaskTransport {
     }
     func cancel(taskId: String) async throws -> ServerTaskSnapshot { ServerTaskSnapshot(taskId: taskId, status: .cancelled) }
 }
+
+/// The first `status` asks a question; the second parks until released (still showing the
+/// question); `respond` acknowledges. Used to answer while a poll is in flight.
+actor AnswerRaceTransport: TaskTransport {
+    private var statuses = 0
+    private(set) var respondCalls = 0
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func waitUntilParked(file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<100_000 {
+            if waiter != nil { return }
+            await Task.yield()
+        }
+        XCTFail("the poll never reached the transport", file: file, line: line)
+    }
+
+    func release() {
+        waiter?.resume()
+        waiter = nil
+    }
+
+    func submit(tool: String, arguments: [String: String], idempotencyKey: String) async throws -> ServerTaskSnapshot {
+        ServerTaskSnapshot(taskId: "T1", status: .working)
+    }
+
+    func status(taskId: String) async throws -> ServerTaskSnapshot {
+        statuses += 1
+        if statuses == 2 { await withCheckedContinuation { waiter = $0 } }
+        return ServerTaskSnapshot(taskId: "T1", status: .inputRequired, inputRequest: approvalRequest())
+    }
+
+    func find(idempotencyKey: String) async throws -> ServerTaskSnapshot? { nil }
+
+    func respond(taskId: String, requestId: String, answer: ElicitationAnswer) async throws -> ServerTaskSnapshot {
+        respondCalls += 1
+        return ServerTaskSnapshot(taskId: "T1", status: .working, summary: "answer received")
+    }
+
+    func cancel(taskId: String) async throws -> ServerTaskSnapshot { ServerTaskSnapshot(taskId: "T1", status: .cancelled) }
+}
