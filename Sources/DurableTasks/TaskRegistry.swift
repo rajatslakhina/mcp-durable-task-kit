@@ -64,11 +64,22 @@ public enum RegistryError: Error, Equatable, Sendable {
 /// - *Answers survive.* An answer is written to an outbox before it is sent and retried
 ///   until the server acknowledges or rejects it; an answered question does not reappear.
 /// - *Push is a hint.* A push only makes a task due now; the poll decides its state.
-/// - *Bounded.* At most `policy.maxRecords` records and `eventLogCapacity` events.
+/// - *Bounded.* At most `policy.maxRecords` records and `eventLogCapacity` events. (One
+///   exception: if a build lowers `maxRecords`, `restore()` keeps unfinished tasks above the
+///   new cap rather than drop live work, and `start` refuses new tasks until they finish.)
+/// - *The store is never overwritten blind.* If `restore()` cannot read the store (a file
+///   from a newer build, or an I/O error), the registry refuses to write it, and `start`
+///   throws `.persistenceUnavailable`, until a later `restore()` succeeds. Call `restore()`
+///   before anything else.
 ///
-/// Polls run one at a time per registry, and at most one exchange per task is in flight.
-/// `cancel(_:)` is the exception: it is sent immediately, and the ordering rule above
-/// keeps a slower poll that was already in flight from overwriting its result.
+/// At most one exchange per task is in flight. Each `pollDueTasks()` call polls its due tasks
+/// one after another; two overlapping calls (a timer and a push handler) can run exchanges for
+/// *different* tasks at the same time. `cancel(_:)` is sent immediately even if a poll for the
+/// same task is in flight; the ordering rule keeps the slower poll from overwriting its result.
+///
+/// Store writes are synchronous on the actor. The whole set (at most `maxRecords` records) is
+/// written when a record changes; a response that changes nothing but the last-contact time
+/// is written at most once a minute per task.
 public actor TaskRegistry {
     public static let eventLogCapacity = 200
 
@@ -89,6 +100,12 @@ public actor TaskRegistry {
     private var inFlight: Set<String> = []
     private var eventLog: [RegistryEvent] = []
     private var eventCounter: UInt64 = 0
+    /// False after a `restore()` that could not read the store; writes are refused until a
+    /// later `restore()` succeeds, so an unreadable or newer file is never overwritten.
+    private var storeWritable = true
+    /// Last-contact time as of the last write, per task, to throttle contact-only writes.
+    private var persistedContactMs: [String: Int64] = [:]
+    static let contactPersistIntervalMs: Int64 = 60_000
 
     public init(
         transport: any TaskTransport,
@@ -119,17 +136,37 @@ public actor TaskRegistry {
         let loaded: [TaskRecord]
         do {
             loaded = try store.load()
+        } catch StoreError.corrupt(let quarantinedTo) {
+            // The unreadable file was moved aside (or there was nothing to move), so writing a
+            // fresh store loses nothing.
+            storeWritable = true
+            emit(.storeUnreadable("corrupt; moved to \(quarantinedTo ?? "nowhere")"), "")
+            return 0
         } catch {
+            // A newer build's file or an I/O error: keep the file exactly as it is.
+            let writable = false
+            storeWritable = writable
             emit(.storeUnreadable(String(describing: error)), "")
             return 0
         }
+        storeWritable = true
         let now = clock.nowMs()
         var count = 0
-        for record in loaded where records[record.localId] == nil {
+        for loadedRecord in loaded where records[loadedRecord.localId] == nil {
+            var record = loadedRecord
+            // The file may come from an older build or have been edited: re-establish the
+            // invariants the rest of the registry relies on.
+            record.pollIntervalMs = PollPolicy.clampInterval(record.pollIntervalMs)
+            record.consecutiveFailures = max(0, record.consecutiveFailures)
+            record.resubmits = max(0, record.resubmits)
+            let overflow = record.answeredRequestIds.count - TaskRecord.answeredHistoryLimit
+            if overflow > 0 { record.answeredRequestIds.removeFirst(overflow) }
             records[record.localId] = record
+            persistedContactMs[record.localId] = record.lastContactMs
             if !record.phase.isTerminal { dueAtMs[record.localId] = now }
             count += 1
         }
+        pruneTerminalRecords(keepingRoomForNew: false)
         emit(.restored(count: count), "")
         return count
     }
@@ -181,7 +218,9 @@ public actor TaskRegistry {
             .sorted { ($0.createdAtMs, $0.localId) < ($1.createdAtMs, $1.localId) }
             .map(\.localId)
         for localId in due {
-            await poll(localId)
+            // An overlapping call may have polled this task while we were suspended.
+            let stillDue = (dueAtMs[localId] ?? clock.nowMs()) <= clock.nowMs()
+            if stillDue { await poll(localId) }
         }
     }
 
@@ -207,18 +246,25 @@ public actor TaskRegistry {
         guard current.phase == .remote(.inputRequired), let request = current.pendingInput, current.taskId != nil else {
             throw RegistryError.notAwaitingInput
         }
-        let allowed = Self.permits(answer, under: elicitationPolicy.evaluate(request))
+        let allowed = Self.permits(answer, under: elicitationPolicy.evaluate(request, requestingServer: current.serverName))
         guard allowed else { throw RegistryError.answerNotAllowed }
 
+        let before = current
         current.pendingAnswer = PendingAnswer(requestId: request.requestId, answer: answer)
         current.rememberAnswered(request.requestId)
         current.pendingInput = nil
         let old = current.phase
         current.phase = .remote(.working)
         records[localId] = current
+        // Outbox: the answer is on disk before it is sent. If it cannot be saved, nothing is
+        // sent and the question stays on screen.
+        let queuedDurably = persist()
+        guard queuedDurably else {
+            records[localId] = before
+            throw RegistryError.persistenceUnavailable
+        }
         emit(.answerQueued(requestId: request.requestId), localId)
         emit(.phaseChanged(from: old, to: current.phase), localId)
-        _ = persist()
         dueAtMs[localId] = clock.nowMs()
         await poll(localId)
     }
@@ -266,17 +312,26 @@ public actor TaskRegistry {
     }
 
     /// What the policy says about the question a task is waiting on, if any.
+    /// Evaluated against the server name the client started the task with, not the name the
+    /// request claims for itself.
     public func verdict(for localId: String) -> ElicitationVerdict? {
-        guard let request = records[localId]?.pendingInput else { return nil }
-        return elicitationPolicy.evaluate(request)
+        guard let record = records[localId], let request = record.pendingInput else { return nil }
+        return elicitationPolicy.evaluate(request, requestingServer: record.serverName)
     }
 
-    /// Milliseconds until the next poll or expiry is due (0 if overdue), or `nil` when
-    /// every task is finished.
+    /// Everything the UI needs to show the question a task is waiting on, if any.
+    public func prompt(for localId: String) -> ElicitationPrompt? {
+        guard let record = records[localId], let request = record.pendingInput else { return nil }
+        return elicitationPolicy.prompt(for: request, requestingServer: record.serverName)
+    }
+
+    /// Milliseconds until the next poll or expiry is due (0 if overdue), or `nil` when nothing
+    /// needs scheduling. Tasks with an exchange in flight are skipped: the call that owns the
+    /// exchange schedules them when it completes.
     public func nextDueInMs() -> Int64? {
         let now = clock.nowMs()
         var earliest: Int64?
-        for record in records.values where !record.phase.isTerminal {
+        for record in records.values where !record.phase.isTerminal && !inFlight.contains(record.localId) {
             var due = dueAtMs[record.localId] ?? now
             if let expiresAt = record.expiresAtMs { due = min(due, expiresAt) }
             earliest = min(earliest ?? due, due)
@@ -285,7 +340,7 @@ public actor TaskRegistry {
     }
 
     /// When to call `pollDueTasks()` next, or `.deferToPush` when that would fall after the
-    /// remaining background time. `nil` when nothing is unfinished.
+    /// remaining background time. `nil` when nothing needs scheduling.
     public func nextPollDecision(backgroundRemainingMs: Int64?) -> PollDecision? {
         guard let delay = nextDueInMs() else { return nil }
         return policy.decide(delayMs: delay, backgroundRemainingMs: backgroundRemainingMs)
@@ -361,20 +416,27 @@ public actor TaskRegistry {
             transition(localId, to: .lost)
             return
         }
-        let old = current.phase
+        let before = current
+        let now = clock.nowMs()
         current.resubmits = Saturating.increment(current.resubmits)
         current.taskId = nil
         current.phase = .submitting
         current.pendingInput = nil
         current.pendingAnswer = nil
+        // A new server task gets a new TTL; the old anchor would expire it early.
+        current.ttlMs = nil
+        current.ttlAnchorMs = nil
+        current.lastContactMs = now
         records[localId] = current
-        lastAppliedIssue[localId] = nil
-        if old != current.phase { emit(.phaseChanged(from: old, to: current.phase), localId) }
-        // Write-ahead again: the spent resubmit is on disk before the submit goes out.
+        // Write-ahead again: the spent resubmit is on disk before the submit goes out. If it
+        // cannot be saved, undo it and try again on a later poll.
         guard persist() else {
-            dueAtMs[localId] = Saturating.add(clock.nowMs(), PollPolicy.clampInterval(current.pollIntervalMs))
+            records[localId] = before
+            dueAtMs[localId] = Saturating.add(now, PollPolicy.clampInterval(before.pollIntervalMs))
             return
         }
+        lastAppliedIssue[localId] = nil
+        emit(.phaseChanged(from: before.phase, to: current.phase), localId)
         emit(.resubmitted, localId)
         let issue = nextIssue()
         inFlight.insert(localId)
@@ -421,6 +483,7 @@ public actor TaskRegistry {
     /// Applies one server response, if it is newer than the last one applied.
     private func apply(_ snapshot: ServerTaskSnapshot, issue: UInt64, to localId: String) {
         guard var current = records[localId] else { return }
+        let original = current
         if let last = lastAppliedIssue[localId], issue <= last {
             emit(.staleResponseDropped, localId)
             return
@@ -471,7 +534,12 @@ public actor TaskRegistry {
         records[localId] = current
         if old != next { emit(.phaseChanged(from: old, to: next), localId) }
         dueAtMs[localId] = next.isTerminal ? nil : Saturating.add(now, PollPolicy.clampInterval(current.pollIntervalMs))
-        _ = persist()
+        var ignoringContact = current
+        ignoringContact.lastContactMs = original.lastContactMs
+        let contactAge = Saturating.subtract(now, persistedContactMs[localId] ?? .min)
+        if ignoringContact != original || contactAge >= Self.contactPersistIntervalMs {
+            _ = persist()
+        }
     }
 
     private func settle(_ pending: PendingAnswer, accepted: Bool, _ localId: String) {
@@ -514,9 +582,10 @@ public actor TaskRegistry {
 
     // MARK: - Housekeeping
 
-    /// Makes room for one more record by dropping the oldest finished ones.
-    private func pruneTerminalRecords() {
-        var excess = records.count - policy.maxRecords + 1
+    /// Drops the oldest finished records until the set fits the cap (with room for one more
+    /// when `keepingRoomForNew`).
+    private func pruneTerminalRecords(keepingRoomForNew: Bool = true) {
+        var excess = records.count - policy.maxRecords + (keepingRoomForNew ? 1 : 0)
         guard excess > 0 else { return }
         let finished = records.values
             .filter { $0.phase.isTerminal }
@@ -535,11 +604,18 @@ public actor TaskRegistry {
         records[localId] = nil
         dueAtMs[localId] = nil
         lastAppliedIssue[localId] = nil
+        persistedContactMs[localId] = nil
     }
 
     private func persist() -> Bool {
+        guard storeWritable else {
+            emit(.persistenceFailed, "")
+            return false
+        }
         do {
-            try store.save(allRecords())
+            let snapshot = allRecords()
+            try store.save(snapshot)
+            for record in snapshot { persistedContactMs[record.localId] = record.lastContactMs }
             return true
         } catch {
             emit(.persistenceFailed, "")

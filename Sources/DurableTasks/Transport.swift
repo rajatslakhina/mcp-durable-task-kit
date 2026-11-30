@@ -4,12 +4,19 @@ import Foundation
 /// (streamable HTTP, or whatever the server negotiated); tests and the demo use
 /// `ScriptedTaskServer`.
 ///
-/// The registry relies on two properties of the server, and they are requirements a lead
+/// The registry relies on three properties of the server, and they are requirements a lead
 /// puts on the server team, not things the client can enforce:
 /// 1. **Submits are idempotent by key.** A second `submit` with the same `idempotencyKey`
 ///    returns the existing task instead of starting another one.
 /// 2. **Responses are linearizable per task.** A request sent later reflects server state at
 ///    least as new as one sent earlier. The registry uses this to drop late responses.
+/// 3. **Answers are idempotent by request id.** Answer delivery is at-least-once: after a lost
+///    acknowledgement the outbox sends the same `respond` again, so the server must accept a
+///    repeat as a no-op or reject it.
+///
+/// And one requirement on the adapter: **every call must time out.** The registry sets no
+/// deadline of its own, and polls within one `pollDueTasks()` call run one after another, so a
+/// call that hangs holds up every task queued behind it.
 public protocol TaskTransport: Sendable {
     func submit(tool: String, arguments: [String: String], idempotencyKey: String) async throws -> ServerTaskSnapshot
     func status(taskId: String) async throws -> ServerTaskSnapshot
@@ -45,10 +52,16 @@ public enum ProtocolNegotiator {
     /// Anthropic's 24 Nov 2026 Tasks and Elicitation announcement).
     public static let tasksMinimumVersion = "2026-07-28"
 
+    ///
+    /// Elicitation has been in MCP since the 2025-06-18 revision, and tasks first appeared, as
+    /// an experimental feature, in 2025-11-25. This client only treats the GA shape as durable,
+    /// so by default an older server that advertises experimental tasks is `.synchronousOnly`.
+    /// Pass an earlier `tasksMinimumVersion` if you have verified that server's task semantics.
     public static func negotiate(
         clientVersions: [String],
         serverVersions: [String],
-        serverAdvertisesTasks: Bool
+        serverAdvertisesTasks: Bool,
+        tasksMinimumVersion: String = ProtocolNegotiator.tasksMinimumVersion
     ) -> TransportMode {
         let client = Set(clientVersions.filter(isRevision))
         let server = Set(serverVersions.filter(isRevision))

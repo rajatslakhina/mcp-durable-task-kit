@@ -65,6 +65,13 @@ actor QueueTransport: TaskTransport {
     var responds: [Result<ServerTaskSnapshot, TransportError>] = []
     var cancels: [Result<ServerTaskSnapshot, TransportError>] = []
     private(set) var calls: [String] = []
+    /// When set, `respond` records whether the store already held the queued answer.
+    let probeStore: InMemoryTaskStore?
+    private(set) var answerStoredAtRespond: [Bool] = []
+
+    init(probeStore: InMemoryTaskStore? = nil) {
+        self.probeStore = probeStore
+    }
 
     func queue(
         submits: [Result<ServerTaskSnapshot, TransportError>] = [],
@@ -99,7 +106,10 @@ actor QueueTransport: TaskTransport {
     }
 
     func respond(taskId: String, requestId: String, answer: ElicitationAnswer) async throws -> ServerTaskSnapshot {
-        try pop(&responds, "respond")
+        if let probeStore {
+            answerStoredAtRespond.append(probeStore.records.contains { $0.pendingAnswer?.requestId == requestId })
+        }
+        return try pop(&responds, "respond")
     }
 
     func cancel(taskId: String) async throws -> ServerTaskSnapshot {

@@ -165,6 +165,10 @@ public enum ElicitationRefusal: Equatable, Sendable, CustomStringConvertible {
     /// A field that looks like it collects a password, token, key, PIN or similar.
     case credentialField(String)
     case emptyForm
+    /// The form breaks a structural rule (`FormSchema` limits) that `FormSchema.decode`
+    /// would have rejected. Re-checked here because a request can be built or decoded
+    /// without going through `decode`.
+    case malformedForm(String)
     case malformedURL
     case insecureURL(scheme: String)
     case urlHasCredentials
@@ -175,6 +179,7 @@ public enum ElicitationRefusal: Equatable, Sendable, CustomStringConvertible {
         switch self {
         case let .credentialField(name): return "field \"\(name)\" asks for a credential"
         case .emptyForm: return "the form has no fields"
+        case let .malformedForm(reason): return "the form is malformed: \(reason)"
         case .malformedURL: return "the link is not a valid URL"
         case let .insecureURL(scheme): return "the link uses \"\(scheme)\", not https"
         case .urlHasCredentials: return "the link embeds a user name or password"
@@ -188,6 +193,20 @@ public enum ElicitationVerdict: Equatable, Sendable {
     case form(FormSpec)
     case link(URL, host: String)
     case refused([ElicitationRefusal])
+}
+
+/// Everything the UI needs to show a question: who is asking, the cleaned message, and the
+/// policy's verdict. Built by `TaskRegistry.prompt(for:)`.
+public struct ElicitationPrompt: Equatable, Sendable {
+    /// The server the *client* started the task with. This is the name to show.
+    public let requestingServer: String
+    /// The name the request claimed for itself, when it differs from `requestingServer`.
+    /// A mismatch is worth showing as a warning: the server is describing itself as someone else.
+    public let claimedServerName: String?
+    /// The request's message with control and bidirectional-override characters removed,
+    /// truncated to `ElicitationPolicy.maxMessageLength`.
+    public let message: String
+    public let verdict: ElicitationVerdict
 }
 
 /// The rules every elicitation passes before it reaches the screen.
@@ -207,23 +226,63 @@ public struct ElicitationPolicy: Sendable, Equatable {
         self.allowedURLHosts = allowedURLHosts.map { Set($0.map { $0.lowercased() }) }
     }
 
+    /// Words that are a credential on their own.
     static let credentialWords: Set<String> = [
-        "password", "passwd", "passcode", "passphrase", "pin", "secret", "token", "otp", "totp",
-        "mfa", "2fa", "credential", "credentials", "apikey", "privatekey", "cvv", "cvc", "ssn",
+        "password", "passwd", "pwd", "pass", "passcode", "passphrase", "pin", "secret", "token",
+        "otp", "totp", "hotp", "mfa", "2fa", "credential", "credentials", "cvv", "cvc", "ssn",
         "seed", "mnemonic",
     ]
 
-    public func evaluate(_ request: ElicitationRequest) -> ElicitationVerdict {
+    /// Credentials spelled as two or three words (`apiKey`, `oneTimeCode`, `smsCode`).
+    static let credentialPhrases: Set<String> = [
+        "apikey", "privatekey", "accesskey", "secretkey", "signingkey", "licensekey", "authkey",
+        "securitycode", "verificationcode", "smscode", "authcode", "recoverycode", "backupcode",
+        "resetcode", "onetimecode", "onetimepassword",
+    ]
+
+    /// Evaluates a request. Pass the server name the client started the task with as
+    /// `requestingServer`; the name inside the request is the server's own claim and is only
+    /// used when nothing better is known.
+    public func evaluate(_ request: ElicitationRequest, requestingServer: String? = nil) -> ElicitationVerdict {
         switch request.mode {
         case let .form(schema):
-            return evaluateForm(schema, request: request)
+            return evaluateForm(schema, request: request, requestingServer: requestingServer ?? request.serverName)
         case let .url(raw):
             return evaluateURL(raw)
         }
     }
 
-    private func evaluateForm(_ schema: FormSchema, request: ElicitationRequest) -> ElicitationVerdict {
+    /// The prompt to show for a request on a task the client started against `requestingServer`.
+    public func prompt(for request: ElicitationRequest, requestingServer: String) -> ElicitationPrompt {
+        let claimed = Self.clean(request.serverName)
+        return ElicitationPrompt(
+            requestingServer: requestingServer,
+            claimedServerName: claimed == requestingServer ? nil : claimed,
+            message: displayMessage(request.message),
+            verdict: evaluate(request, requestingServer: requestingServer))
+    }
+
+    func displayMessage(_ raw: String) -> String {
+        let cleaned = Self.clean(raw)
+        return cleaned.count > maxMessageLength ? String(cleaned.prefix(maxMessageLength)) + "…" : cleaned
+    }
+
+    /// Removes control characters (`Cc`) and format characters (`Cf`, which includes the
+    /// bidirectional overrides used to make text read differently from how it is stored).
+    static func clean(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .format: continue
+            default: scalars.append(scalar)
+            }
+        }
+        return String(scalars)
+    }
+
+    private func evaluateForm(_ schema: FormSchema, request: ElicitationRequest, requestingServer: String) -> ElicitationVerdict {
         guard !schema.fields.isEmpty else { return .refused([.emptyForm]) }
+        if let problem = Self.structuralProblem(schema) { return .refused([.malformedForm(problem)]) }
         var refusals: [ElicitationRefusal] = []
         for field in schema.fields {
             let isPasswordFormat = field.format?.lowercased() == "password"
@@ -232,16 +291,40 @@ public struct ElicitationPolicy: Sendable, Equatable {
             }
         }
         guard refusals.isEmpty else { return .refused(refusals) }
-        let message = request.message.count > maxMessageLength
-            ? String(request.message.prefix(maxMessageLength)) + "…"
-            : request.message
+        let claimed = Self.clean(request.serverName)
+        let fields = schema.fields.map { field -> FieldSchema in
+            var copy = field
+            copy.title = field.title.map(Self.clean)
+            return copy
+        }
         return .form(FormSpec(
             requestId: request.requestId,
-            requestingServer: request.serverName,
-            message: message,
-            fields: schema.fields,
+            requestingServer: requestingServer,
+            claimedServerName: claimed == requestingServer ? nil : claimed,
+            message: displayMessage(request.message),
+            fields: fields,
             required: Set(schema.required)
         ))
+    }
+
+    /// The `FormSchema.decode` rules, applied to a schema however it was built.
+    static func structuralProblem(_ schema: FormSchema) -> String? {
+        guard schema.fields.count <= FormSchema.maxFields else { return "more than \(FormSchema.maxFields) fields" }
+        var seen = Set<String>()
+        for field in schema.fields {
+            guard !field.name.isEmpty, field.name.count <= FormSchema.maxFieldNameLength else {
+                return "invalid field name"
+            }
+            guard seen.insert(field.name).inserted else { return "duplicate field \(field.name)" }
+            if field.enumValues != nil, field.type != .string { return "\(field.name).enum on a non-string field" }
+            if let values = field.enumValues, values.isEmpty { return "\(field.name).enum is empty" }
+            if let low = field.minLength, let high = field.maxLength, low > high { return "\(field.name).minLength > maxLength" }
+            if let low = field.minimum, let high = field.maximum, !(low <= high) { return "\(field.name).minimum > maximum" }
+        }
+        for name in schema.required where !seen.contains(name) {
+            return "required field \(name) is not defined"
+        }
+        return nil
     }
 
     private func evaluateURL(_ raw: String) -> ElicitationVerdict {
@@ -257,12 +340,19 @@ public struct ElicitationPolicy: Sendable, Equatable {
         return .link(url, host: host)
     }
 
-    /// Splits `apiKey`, `api_key`, `API-Key` and `api key` into words, then checks each word
-    /// and each adjacent pair (`api`+`key`, `private`+`key`) against `credentialWords`.
+    /// Splits `apiKey`, `api_key`, `API-Key`, `api key` and `cvv2` into words, then checks
+    /// each word against `credentialWords` and each run of two or three adjacent words
+    /// (`api`+`key`, `one`+`time`+`code`) against `credentialPhrases`.
     static func looksLikeCredential(_ text: String) -> Bool {
         let words = words(in: text)
         if words.contains(where: credentialWords.contains) { return true }
-        return zip(words, words.dropFirst()).contains { credentialWords.contains($0 + $1) }
+        for length in 2...3 where words.count >= length {
+            for start in 0...(words.count - length) {
+                let phrase = words[start..<(start + length)].joined()
+                if credentialPhrases.contains(phrase) { return true }
+            }
+        }
+        return false
     }
 
     static func words(in text: String) -> [String] {
@@ -275,12 +365,16 @@ public struct ElicitationPolicy: Sendable, Equatable {
                 if !current.isEmpty { words.append(current.lowercased()); current = "" }
                 continue
             }
-            // A new word starts at `aB` (camelCase) and at the last capital of a run that
-            // is followed by lowercase (`OTPCode` -> `otp`, `code`).
-            if character.isUppercase, !current.isEmpty, index > characters.startIndex {
+            if !current.isEmpty, index > characters.startIndex {
                 let previous = characters[index - 1]
                 let nextIsLower = index + 1 < characters.endIndex && characters[index + 1].isLowercase
-                if previous.isLowercase || previous.isNumber || (previous.isUppercase && nextIsLower) {
+                // A new word starts at `aB` (camelCase), at the last capital of a run followed
+                // by lowercase (`OTPCode` -> `otp`, `code`), and where digits follow letters
+                // (`cvv2` -> `cvv`, `2`; `2fa` stays whole).
+                let camel = character.isUppercase
+                    && (previous.isLowercase || previous.isNumber || (previous.isUppercase && nextIsLower))
+                let letterToDigit = character.isNumber && previous.isLetter
+                if camel || letterToDigit {
                     words.append(current.lowercased())
                     current = ""
                 }
@@ -295,8 +389,11 @@ public struct ElicitationPolicy: Sendable, Equatable {
 /// A form the policy accepted, ready to render, with its own validator.
 public struct FormSpec: Equatable, Sendable {
     public let requestId: String
-    /// Shown next to the question, so the user knows which server is asking.
+    /// The server the client started the task with (when evaluated through the registry),
+    /// so the user knows which server is asking.
     public let requestingServer: String
+    /// What the request claimed to be, when that differs from `requestingServer`.
+    public let claimedServerName: String?
     public let message: String
     public let fields: [FieldSchema]
     public let required: Set<String>

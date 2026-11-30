@@ -21,7 +21,8 @@ final class ElicitationPolicyTests: XCTestCase {
         let policy = ElicitationPolicy()
         let names = [
             "password", "apiKey", "api_key", "API-Key", "accessToken", "OTPCode", "pinCode",
-            "clientSecret", "seed phrase", "privateKey", "cardCVV",
+            "clientSecret", "seed phrase", "privateKey", "cardCVV", "oneTimeCode", "verificationCode",
+            "smsCode", "securityCode", "accessKey", "licenseKey", "pwd", "pass", "cvv2",
         ]
         for name in names {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
@@ -31,7 +32,10 @@ final class ElicitationPolicyTests: XCTestCase {
 
     func testOrdinaryFieldsAreRendered() {
         let policy = ElicitationPolicy()
-        for name in ["environment", "shipping", "spinner", "pinnacle", "keyboardLayout", "tokenizerName"] {
+        for name in [
+            "environment", "shipping", "spinner", "pinnacle", "keyboardLayout", "tokenizerName", "zipCode",
+            "passport", "bypassMode", "promoCode",
+        ] {
             let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
             guard case .form = verdict else { return XCTFail("\(name) was refused: \(verdict)") }
         }
@@ -95,10 +99,57 @@ final class ElicitationPolicyTests: XCTestCase {
         XCTAssertEqual(link("https://evil.example/x", policy: policy), .refused([.hostNotAllowed("evil.example")]))
     }
 
+    func testAFormBuiltWithoutDecodeIsStillHeldToTheSchemaLimits() {
+        let policy = ElicitationPolicy()
+        let duplicate = form([FieldSchema(name: "env", type: .string), FieldSchema(name: "env", type: .string)])
+        XCTAssertEqual(policy.evaluate(duplicate), .refused([.malformedForm("duplicate field env")]))
+        let enumOnInteger = form([FieldSchema(name: "n", type: .integer, enumValues: ["1"])])
+        XCTAssertEqual(policy.evaluate(enumOnInteger), .refused([.malformedForm("n.enum on a non-string field")]))
+        let tooMany = form((0...FormSchema.maxFields).map { FieldSchema(name: "f\($0)", type: .string) })
+        XCTAssertEqual(policy.evaluate(tooMany), .refused([.malformedForm("more than 32 fields")]))
+        let undefinedRequired = form([FieldSchema(name: "env", type: .string)], required: ["ghost"])
+        XCTAssertEqual(
+            policy.evaluate(undefinedRequired), .refused([.malformedForm("required field ghost is not defined")]))
+    }
+
+    func testControlAndBidiOverrideCharactersAreStrippedFromWhatIsShown() {
+        let request = ElicitationRequest(
+            requestId: "r", serverName: "build-agent",
+            message: "Approve\u{0007} the \u{202E}txt.exe\u{202C} upload",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "environment", title: "Env\u{200F}ironment", type: .string)])))
+        let prompt = ElicitationPolicy().prompt(for: request, requestingServer: "build-agent")
+        XCTAssertEqual(prompt.message, "Approve the txt.exe upload")
+        guard case let .form(spec) = prompt.verdict else { return XCTFail("expected a form") }
+        XCTAssertEqual(spec.fields.first?.title, "Environment")
+    }
+
+    func testTheServerTheClientChoseIsShownAndAnImpersonationIsFlagged() {
+        let request = ElicitationRequest(
+            requestId: "r", serverName: "Apple ID", message: "Confirm your account",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "environment", type: .string)])))
+        let prompt = ElicitationPolicy().prompt(for: request, requestingServer: "build-agent")
+        XCTAssertEqual(prompt.requestingServer, "build-agent")
+        XCTAssertEqual(prompt.claimedServerName, "Apple ID")
+        guard case let .form(spec) = prompt.verdict else { return XCTFail("expected a form") }
+        XCTAssertEqual(spec.requestingServer, "build-agent")
+        XCTAssertEqual(spec.claimedServerName, "Apple ID")
+
+        let honest = ElicitationPolicy().prompt(
+            for: ElicitationRequest(requestId: "r", serverName: "build-agent", message: "m", mode: .url("https://a.example/x")),
+            requestingServer: "build-agent")
+        XCTAssertNil(honest.claimedServerName)
+        XCTAssertEqual(honest.message, "m")
+        guard case let .link(_, host) = honest.verdict else { return XCTFail("expected a link") }
+        XCTAssertEqual(host, "a.example")
+    }
+
     func testWordSplittingHandlesCamelCaseAcronymsAndSeparators() {
         XCTAssertEqual(ElicitationPolicy.words(in: "OTPCode"), ["otp", "code"])
         XCTAssertEqual(ElicitationPolicy.words(in: "apiKey"), ["api", "key"])
-        XCTAssertEqual(ElicitationPolicy.words(in: "API-Key_v2 name"), ["api", "key", "v2", "name"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "API-Key_v2 name"), ["api", "key", "v", "2", "name"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "cvv2"), ["cvv", "2"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "2fa"), ["2fa"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "oneTimeCode"), ["one", "time", "code"])
         XCTAssertEqual(ElicitationPolicy.words(in: ""), [])
         XCTAssertEqual(ElicitationPolicy.words(in: "--"), [])
     }
@@ -106,7 +157,7 @@ final class ElicitationPolicyTests: XCTestCase {
 
 final class FormValidationTests: XCTestCase {
     private let spec = FormSpec(
-        requestId: "r", requestingServer: "s", message: "m",
+        requestId: "r", requestingServer: "s", claimedServerName: nil, message: "m",
         fields: [
             FieldSchema(name: "environment", type: .string, enumValues: ["staging", "production"]),
             FieldSchema(name: "batchSize", type: .integer, minimum: 1, maximum: 500),

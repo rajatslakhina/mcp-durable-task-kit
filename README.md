@@ -5,7 +5,7 @@
 [![CI](https://github.com/rajatslakhina/mcp-durable-task-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/rajatslakhina/mcp-durable-task-kit/actions/workflows/ci.yml)
 ![Swift 6](https://img.shields.io/badge/Swift-6-orange) ![iOS 17+ · macOS 14+](https://img.shields.io/badge/platforms-iOS%2017%2B%20%C2%B7%20macOS%2014%2B-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-A synchronous `tools/call` has roughly 30 to 60 seconds before something times out. Agent work now runs for minutes or hours, so the MCP Tasks and Elicitation features Anthropic made generally available on 24 Nov 2026 (MCP revision 2026-07-28) let a server return a **task handle** instead (`taskId`, a status of `working` / `input_required` / `completed` / `failed` / `cancelled`, a TTL and a suggested poll interval) and pause the task to **ask the user** for structured input (elicitation).
+A synchronous `tools/call` has roughly 30 to 60 seconds before something times out. Agent work now runs for minutes or hours, so with MCP Tasks and Elicitation, which Anthropic made generally available on 24 Nov 2026 (MCP revision 2026-07-28; elicitation has existed since 2025-06-18 and tasks were experimental in 2025-11-25), a server can return a **task handle** instead (`taskId`, a status of `working` / `input_required` / `completed` / `failed` / `cancelled`, a TTL and a suggested poll interval) and pause the task to **ask the user** for structured input (elicitation).
 
 On a desktop, the hard part is polling. On a phone, it's everything else: iOS suspends the app mid-task, kills it under memory pressure, drops the network in a lift, and wakes it later with a push that may be stale. The questions a lead has to answer before shipping this are system questions:
 
@@ -14,7 +14,7 @@ On a desktop, the hard part is polling. On a phone, it's everything else: iOS su
 - The user answered the agent's question, then the app was killed. **Did the answer arrive?**
 - The agent asks for "your production API key". **Do we render that form?**
 
-This package answers each of them in code, and each answer has a test that fails if the code is broken (enforced by a mutation check in CI).
+This package answers each of them in code. Each guarantee has a test, and CI runs a mutation check that breaks each guarantee in at least one place and requires its test to fail.
 
 <p align="center"><img src="https://raw.githubusercontent.com/rajatslakhina/mcp-durable-task-demo-app/main/Demo/Screenshots/1-crash-recovery.png" width="300" alt="The demo after a simulated crash: the submit landed but its response was lost, the app was killed, and on relaunch the task was found by its idempotency key instead of being submitted again"></p>
 
@@ -29,7 +29,7 @@ Long-running agent work turns an AI feature into a distributed system with a pho
 | App killed after the submit lands, before the ack | Forgets the job, or resubmits it on relaunch (two migrations, two charges) | Saves the task **before** sending; on relaunch asks the server **by idempotency key** and adopts the job it finds |
 | Long silence (tunnel, flight mode) | Shows "failed" (wrong) or spins forever | Backs off with jitter; after 5 minutes of silence marks it **`outcomeUnknown`**, which is not terminal and resolves on the next successful poll |
 | Answer given, app killed before it was sent | Answer lost; job waits for input until its TTL | Answer goes to an **outbox** saved before sending, retried until the server accepts or rejects it |
-| Server asks for a credential | Renders whatever schema arrives | An **elicitation policy** refuses credential-looking fields, insecure links and links with embedded credentials; the user can only decline |
+| Server asks for a credential, or pretends to be someone else | Renders whatever schema arrives, under whatever name the server gives itself | An **elicitation policy** refuses credential-looking fields, insecure links and links with embedded credentials (the user can only decline), and the card names the server *the app* started the task with, flagging a request that calls itself something else |
 
 ## Architecture
 
@@ -48,14 +48,14 @@ Long-running agent work turns an AI feature into a distributed system with a pho
 
 | Type | Job |
 |---|---|
-| `TaskRegistry` | Actor that owns every record. Write-ahead submits, lookup-by-key reconciliation, per-task single-flight polling, ordering of responses, TTL expiry, the answer outbox, capacity and pruning, a bounded event log. |
+| `TaskRegistry` | Actor that owns every record. Write-ahead submits, lookup-by-key reconciliation, per-task single-flight polling, ordering of responses, TTL expiry, the answer outbox, capacity and pruning, a bounded event log, and a refusal to overwrite a store it could not read. |
 | `TaskRecord`, `TaskPhase` | What survives the process. `TaskPhase` adds four client-side states the server never sends: `submitting`, `outcomeUnknown`, `expired`, `lost`. |
-| `TaskTransport` | The port to the server: `submit`, `status`, `find(idempotencyKey:)`, `respond`, `cancel`. Its doc comment states the two server guarantees the client relies on. |
+| `TaskTransport` | The port to the server: `submit`, `status`, `find(idempotencyKey:)`, `respond`, `cancel`. Its doc comment states the three server guarantees the client relies on, and that the adapter must time out every call. |
 | `PollPolicy` | Clamps the server's interval to 250 ms … 30 s, doubles it per consecutive failure (capped, jittered into the top half of the window), sets the 5-minute unknown threshold, and hands over to push when the background budget would run out. Pure and exactly testable. |
-| `ElicitationPolicy`, `FormSchema`, `FormSpec` | Decodes the flat JSON Schema elicitation uses (nested objects and arrays are rejected, not half-rendered), refuses credential prompts and unsafe links, names the server that is asking, and validates answers (types, enums, lengths, ranges, required fields). |
-| `TaskStore`, `FileTaskStore` | Atomic JSON writes with `completeFileProtectionUntilFirstUserAuthentication` on iOS, so a background wake can read the store while the device is locked. A corrupt file is moved aside, not overwritten; a file from a newer build is left untouched. |
+| `ElicitationPolicy`, `ElicitationPrompt`, `FormSchema`, `FormSpec` | Decodes the flat JSON Schema elicitation uses (nested objects and arrays are rejected, not half-rendered) and re-checks those limits on any form however it was built, refuses credential prompts and unsafe links, strips control and bidi-override characters from what is shown, names the server the client started the task with (and flags a request claiming another name), and validates answers (types, enums, lengths, ranges, required fields). |
+| `TaskStore`, `FileTaskStore` | Atomic JSON writes with `completeFileProtectionUntilFirstUserAuthentication` on iOS, so a background wake can read the store while the device is locked. A corrupt file is moved aside, not overwritten. A file from a newer build (or one that cannot be read) is left untouched: after such a `restore()`, the registry refuses to write and `start` throws until a later `restore()` succeeds. |
 | `PushHint` | Parses a task-changed push. Takes only the task id: any status in the payload is ignored. |
-| `ProtocolNegotiator` | Picks the newest common `YYYY-MM-DD` revision (malformed ones are ignored, not string-compared) and says whether durable tasks are on. A synchronous-only server gets `.synchronousOnly`, so the feature knows it must not promise durability. |
+| `ProtocolNegotiator` | Picks the newest common `YYYY-MM-DD` revision (malformed ones are ignored, not string-compared) and says whether durable tasks are on. A synchronous-only server, or by default one that only has 2025-11-25's experimental tasks, gets `.synchronousOnly`, so the feature knows it must not promise durability. |
 | `ScriptedTaskServer` | An in-process scripted server with fault injection (unreachable, response lost after the request landed, server forgets the task). Not an MCP implementation. |
 
 ## Design decisions (and what was rejected)
@@ -66,15 +66,17 @@ Long-running agent work turns an AI feature into a distributed system with a pho
 
 **3. Order by when the request was sent, not when the response arrived.** Every exchange takes a per-process issue number; a response is applied only if its request was sent after the request of the last response applied. Final phases are never left. `cancel` is sent immediately even while a poll is in flight, and this rule is what stops the slower poll from undoing it (`testALateResponseSentBeforeACancelDoesNotPutTheFormBack`). *Trade-off:* this relies on the server answering a later request with state at least as new as an earlier one (linearizable per task), which is stated on `TaskTransport`.
 
-**4. An answer is a durable message, not a function call.** `answer(_:with:)` writes the answer to the record's outbox, marks the request as answered, and only then sends it. Delivery is retried on every poll until the server acknowledges or rejects it; a rejected answer is forgotten, so the server's next response can ask again. A response that still shows an answered question (the server has not caught up) does not put the form back on screen.
+**4. An answer is a durable message, not a function call.** `answer(_:with:)` writes the answer to the record's outbox, marks the request as answered, and only then sends it; if the write fails, nothing is sent and the question stays on screen. Delivery is retried on every poll until the server acknowledges or rejects it; a rejected answer is forgotten, so the server's next response can ask again. A response that still shows an answered question (the server has not caught up) does not put the form back on screen. *Trade-off:* delivery is at-least-once, so the server must treat a repeated answer to the same request id as a no-op or reject it.
 
 **5. Push is a hint.** APNs payloads are not authenticated end to end and can arrive late or out of order. `handleWake(_:)` makes the task due for a poll now and changes nothing else; the poll's answer is what changes state (`testAPushHintMakesTheTaskDueNowWithoutChangingItsState`). *Rejected:* trusting a "completed" in the payload. A replayed or forged push would close a job that is still running.
 
-**6. The server decides what to ask; the app decides what it will show.** `ElicitationPolicy` fails closed. It splits field names and titles into words (`apiKey`, `API-Key`, `OTPCode` → `otp`, `code`) and refuses any field that looks like a password, token, key, PIN, secret, one-time code, card security code or seed phrase, plus `format: "password"`. Links must be plain `https`, must not embed a user name or password, are capped at 4,000 characters, and can be restricted to an allow-list. A refused request can only be declined, and the registry enforces that, not just the UI. *Trade-off:* false positives (`tokenCount` is refused). For a prompt an agent wrote, a false positive costs one decline; a false negative costs a credential.
+**6. The server decides what to ask; the app decides what it will show.** `ElicitationPolicy` fails closed. It splits field names and titles into words (`apiKey`, `API-Key`, `OTPCode` → `otp`, `code`, `cvv2` → `cvv`, `2`) and refuses a field when a word is on a list (`password`, `pwd`, `pass`, `passcode`, `pin`, `secret`, `token`, `otp`, `mfa`, `2fa`, `credential`, `cvv`, `cvc`, `ssn`, `seed`, `mnemonic`, …) or two or three adjacent words form a listed phrase (`apiKey`, `accessKey`, `privateKey`, `licenseKey`, `smsCode`, `securityCode`, `verificationCode`, `oneTimeCode`, …), plus any `format: "password"`. The card names the server the *client* started the task with; the name inside the request is the server's own claim, so a mismatch is surfaced as a warning rather than shown as the asker. Control and bidi-override characters are stripped from the message and titles. Links must be plain `https`, must not embed a user name or password, are capped at 4,000 characters, and can be restricted to an allow-list. A refused request can only be declined, and the registry enforces that, not just the UI. *Trade-off:* false positives (`tokenCount` is refused). For a prompt an agent wrote, a false positive costs one decline; a false negative costs a credential.
 
 **7. Driven, not self-driving.** The registry owns no timer. The app calls `pollDueTasks()` from what iOS actually lets it run (a foreground timer, a `BGAppRefreshTask`, a push handler, launch), and `nextPollDecision(backgroundRemainingMs:)` returns either the next delay or `.deferToPush` when the background budget would run out first. *Rejected:* an internal `Task` loop. It hides the scheduling decision from the code that knows the app's lifecycle, and iOS will suspend it at an arbitrary point anyway.
 
-**8. A wall clock, guarded.** Tasks outlive the process and can outlive a reboot, and monotonic clocks restart at boot, so timestamps are wall-clock milliseconds. Every sum and difference saturates (no arithmetic reachable from the public API can trap), elapsed time is never treated as negative, and the TTL is measured from the first response that carried it, on the client's clock.
+**8. A store it can't read is a store it doesn't write.** A failed `restore()` (a newer build's file, an I/O error before first unlock) puts the registry into a no-write state, because the next save would replace data this build cannot see. A corrupt file is different: it is moved aside first, so writing a fresh store loses nothing. *Trade-off:* an app that skips `restore()` at launch gets no such protection; the docs say to call it first.
+
+**9. A wall clock, guarded.** Tasks outlive the process and can outlive a reboot, and monotonic clocks restart at boot, so timestamps are wall-clock milliseconds. Every sum and difference saturates (no arithmetic reachable from the public API can trap), elapsed time is never treated as negative, and the TTL is measured from the first response that carried it, on the client's clock.
 
 ## Using it
 
@@ -85,7 +87,7 @@ let registry = TaskRegistry(
     transport: MyMCPTaskTransport(session: mcpSession),   // your adapter for the TaskTransport port
     store: FileTaskStore(url: appSupport.appendingPathComponent("agent-tasks.json")))
 
-// At launch: resume everything that was in flight when the app last died.
+// At launch, before anything else: resume everything that was in flight when the app last died.
 await registry.restore()
 await registry.pollDueTasks()
 
@@ -101,31 +103,45 @@ case .deferToPush?, nil: break                       // a push or the next launc
 }
 
 // When a task is waiting for the user:
-if case let .form(spec)? = await registry.verdict(for: task.localId) {
-    let values = try spec.validate(textFieldValues).get()
-    try await registry.answer(task.localId, with: .accept(values))
+if let prompt = await registry.prompt(for: task.localId) {
+    // Show prompt.requestingServer (and warn if prompt.claimedServerName != nil) and prompt.message.
+    if case let .form(spec) = prompt.verdict {
+        let values = try spec.validate(textFieldValues).get()
+        try await registry.answer(task.localId, with: .accept(values))
+    }
 }
 ```
 
 Add it with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/mcp-durable-task-kit.git", from: "1.0.0")
+.package(url: "https://github.com/rajatslakhina/mcp-durable-task-kit.git", from: "1.1.0")
 ```
 
 ## Verification
 
-(Written after CI reports — see below.)
+What was actually run, and where:
+
+- **Locally (macOS, Swift 6.4.2):** `swift build -Xswiftc -warnings-as-errors` from an empty `.build`, then `swift test`: **75 tests, 0 failures**.
+- **[CI](https://github.com/rajatslakhina/mcp-durable-task-kit/actions/workflows/ci.yml) on `macos-15`**, on pushes to `main`, `v*` tags and pull requests, three jobs:
+  - *Build + test*: the same build and test commands, warnings as errors.
+  - *iOS Simulator build*: `xcodebuild build -scheme DurableTasks -destination 'generic/platform=iOS Simulator'`, warnings as errors.
+  - *Mutation check*: `python3 Scripts/mutation_check.py` applies **41 mutants**, each breaking one guarantee in one place: write-ahead and its ordering, lookup by key instead of resubmitting, the resubmit flag, budget, fresh TTL and undo-on-failed-save, the answer outbox and its save-before-send, response ordering, final phases, the answered-question guard, the unknown threshold, TTL expiry, push as a hint, in-flight tasks not reported as due, capacity, the event-log cap, the no-write state after an unreadable store, restore's clamping and pruning, contact-only write throttling, backoff, interval clamping, each elicitation rule (credential words, phrases, word splitting, password format, schema re-checks, character stripping, the server name shown, https, embedded credentials, link length, enums), store downgrade safety and protocol negotiation. Each mutant must still compile and must make its test class fail. All 41 are killed. A mutant per guarantee is a sample of ways to break it, not a proof that no other break exists.
+- **On a Simulator:** the [demo app](https://github.com/rajatslakhina/mcp-durable-task-demo-app) resolved this package from GitHub at 1.1.0 and ran on an iOS 27.2 Simulator (iPhone 17 Pro) through seven launches (six scenarios and the empty default state), staying alive after each; its README has the screenshots.
+- **Not run:** anything on a physical device, a real MCP server, real APNs delivery, or background execution limits.
 
 ## Honest limits
 
 - **Not an MCP implementation.** The package defines the client-side state machine and a `TaskTransport` port. Mapping that port onto a real MCP session (JSON-RPC framing, streamable HTTP, auth) is your adapter's job, and no adapter ships here. `ScriptedTaskServer` is a test double.
-- **It relies on two server properties it cannot enforce:** idempotent submits with lookup by key, and per-task linearizable responses. Against a server without them, "no duplicate jobs" and "late responses are dropped" do not hold.
-- **The 2026-07-28 revision and the 5-minute threshold come from Anthropic's 24 Nov announcement and launch coverage**, not from a spec this package was tested against. Both are parameters (`ProtocolNegotiator.tasksMinimumVersion` is a constant you can compare against your own; `outcomeUnknownAfterMs` is configurable).
-- **The credential filter is a word list.** It catches the common spellings and is tested against them; it will not catch a field called `q7` titled in another language. Treat it as a floor, with a server allow-list on top.
+- **It relies on three server properties it cannot enforce:** idempotent submits with lookup by key, per-task linearizable responses, and idempotent answers by request id (answer delivery is at-least-once). Against a server without them, "no duplicate jobs", "late responses are dropped" and "each answer counts once" do not hold.
+- **Your adapter must time out every call.** The registry sets no deadline, and polls within one `pollDueTasks()` call run one after another, so one hung call holds up every task behind it.
+- **The 2026-07-28 revision and the 5-minute threshold come from Anthropic's 24 Nov announcement and launch coverage**, not from a spec this package was tested against. Both are parameters (`negotiate(..., tasksMinimumVersion:)` and `PollPolicy.outcomeUnknownAfterMs`).
+- **The credential filter is a word list.** It catches the spellings listed above and is tested against them; it will not catch `q7` titled in another language, or a credential word it has never seen. Treat it as a floor, with a server allow-list on top. The server name the user sees is only as trustworthy as the name your app gave `start(...)`.
 - **Arguments are persisted in the clear** (under file protection) so a forgotten task can be resubmitted. Do not pass secrets as tool arguments.
 - **No real device runs.** Background execution, APNs delivery and file protection while locked were not exercised on hardware. The demo app ran on an iOS Simulator (see Verification), and everything in the test suite runs on macOS.
-- **Polls run one at a time per registry.** That keeps the ordering reasoning simple; a client with hundreds of concurrent tasks would want bounded parallelism.
+- **Polls within one `pollDueTasks()` call are sequential.** Overlapping calls (a timer and a push handler) can poll different tasks at once, but one call never runs exchanges in parallel; a client with hundreds of concurrent tasks would want bounded parallelism.
+- **Store writes are synchronous on the registry's actor** and rewrite the whole set (at most `maxRecords` records) when a record changes; a response that changes only the last-contact time is written at most once a minute per task.
+- **Restoring after `maxRecords` was lowered** keeps unfinished tasks above the new cap rather than drop live work; `start` refuses new tasks until they finish.
 
 ## License
 
