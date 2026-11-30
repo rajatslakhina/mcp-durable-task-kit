@@ -194,3 +194,55 @@ actor ProbeTransport: TaskTransport {
     }
     func cancel(taskId: String) async throws -> ServerTaskSnapshot { ServerTaskSnapshot(taskId: taskId, status: .cancelled) }
 }
+
+/// A store whose file is corrupt and could not be moved aside.
+struct UnmovableCorruptStore: TaskStore {
+    func load() throws -> [TaskRecord] { throw StoreError.corrupt(quarantinedTo: nil) }
+    func save(_ records: [TaskRecord]) throws {}
+}
+
+/// Submits return task ids "A", "B", ... in order; `status` parks only for one task id.
+actor SelectiveGateTransport: TaskTransport {
+    private let parkedTaskId: String
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var submitted = 0
+    private var calls: [String: Int] = [:]
+
+    init(parkedTaskId: String) {
+        self.parkedTaskId = parkedTaskId
+    }
+
+    func statusCalls(for taskId: String) -> Int { calls[taskId] ?? 0 }
+
+    func waitUntilParked(file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<100_000 {
+            if waiter != nil { return }
+            await Task.yield()
+        }
+        XCTFail("the poll never reached the transport", file: file, line: line)
+    }
+
+    func release() {
+        waiter?.resume()
+        waiter = nil
+    }
+
+    func submit(tool: String, arguments: [String: String], idempotencyKey: String) async throws -> ServerTaskSnapshot {
+        let letters = ["A", "B", "C", "D"]
+        let id = submitted < letters.count ? letters[submitted] : "Z"
+        submitted += 1
+        return ServerTaskSnapshot(taskId: id, status: .working)
+    }
+
+    func status(taskId: String) async throws -> ServerTaskSnapshot {
+        calls[taskId, default: 0] += 1
+        if taskId == parkedTaskId { await withCheckedContinuation { waiter = $0 } }
+        return ServerTaskSnapshot(taskId: taskId, status: .working)
+    }
+
+    func find(idempotencyKey: String) async throws -> ServerTaskSnapshot? { nil }
+    func respond(taskId: String, requestId: String, answer: ElicitationAnswer) async throws -> ServerTaskSnapshot {
+        throw TransportError.rejected("not used")
+    }
+    func cancel(taskId: String) async throws -> ServerTaskSnapshot { ServerTaskSnapshot(taskId: taskId, status: .cancelled) }
+}

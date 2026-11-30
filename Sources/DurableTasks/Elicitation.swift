@@ -164,6 +164,9 @@ public struct FormValidationError: Error, Equatable, Sendable {
 public enum ElicitationRefusal: Equatable, Sendable, CustomStringConvertible {
     /// A field that looks like it collects a password, token, key, PIN or similar.
     case credentialField(String)
+    /// The message asks for a credential, so free-text fields (strings without an `enum`,
+    /// numbers, integers) are refused whatever they are called. Choices and toggles stay.
+    case freeTextUnderCredentialMessage(String)
     case emptyForm
     /// The form breaks a structural rule (`FormSchema` limits) that `FormSchema.decode`
     /// would have rejected. Re-checked here because a request can be built or decoded
@@ -177,14 +180,16 @@ public enum ElicitationRefusal: Equatable, Sendable, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case let .credentialField(name): return "field \"\(name)\" asks for a credential"
+        case let .credentialField(name): return "field \"\(ElicitationPolicy.clean(name))\" asks for a credential"
+        case let .freeTextUnderCredentialMessage(name):
+            return "the message asks for a credential, so free-text field \"\(ElicitationPolicy.clean(name))\" is not shown"
         case .emptyForm: return "the form has no fields"
-        case let .malformedForm(reason): return "the form is malformed: \(reason)"
+        case let .malformedForm(reason): return "the form is malformed: \(ElicitationPolicy.clean(reason))"
         case .malformedURL: return "the link is not a valid URL"
         case let .insecureURL(scheme): return "the link uses \"\(scheme)\", not https"
         case .urlHasCredentials: return "the link embeds a user name or password"
         case let .urlTooLong(length): return "the link is \(length) characters long"
-        case let .hostNotAllowed(host): return "\(host) is not an allowed host"
+        case let .hostNotAllowed(host): return "\(ElicitationPolicy.clean(host)) is not an allowed host"
         }
     }
 }
@@ -290,6 +295,14 @@ public struct ElicitationPolicy: Sendable, Equatable {
                 refusals.append(.credentialField(field.name))
             }
         }
+        // The field names can be innocent while the message asks for the secret
+        // ("I need your production API key" over a field called `value`).
+        let messageAsksForCredential = Self.looksLikeCredential(Self.clean(request.message))
+        if messageAsksForCredential {
+            for field in schema.fields where Self.isFreeText(field) && !refusals.contains(.credentialField(field.name)) {
+                refusals.append(.freeTextUnderCredentialMessage(field.name))
+            }
+        }
         guard refusals.isEmpty else { return .refused(refusals) }
         let claimed = Self.clean(request.serverName)
         let fields = schema.fields.map { field -> FieldSchema in
@@ -307,7 +320,17 @@ public struct ElicitationPolicy: Sendable, Equatable {
         ))
     }
 
-    /// The `FormSchema.decode` rules, applied to a schema however it was built.
+    static func isFreeText(_ field: FieldSchema) -> Bool {
+        switch field.type {
+        case .string: return field.enumValues == nil
+        case .number, .integer: return true
+        case .boolean: return false
+        }
+    }
+
+    /// The `FormSchema.decode` rules, applied to a schema however it was built, plus one more:
+    /// names and enum values are sent back to the server as typed, so they cannot be cleaned
+    /// for display; one that contains control or format characters is refused instead.
     static func structuralProblem(_ schema: FormSchema) -> String? {
         guard schema.fields.count <= FormSchema.maxFields else { return "more than \(FormSchema.maxFields) fields" }
         var seen = Set<String>()
@@ -316,6 +339,10 @@ public struct ElicitationPolicy: Sendable, Equatable {
                 return "invalid field name"
             }
             guard seen.insert(field.name).inserted else { return "duplicate field \(field.name)" }
+            guard clean(field.name) == field.name else { return "a field name contains control characters" }
+            if let values = field.enumValues, values.contains(where: { clean($0) != $0 }) {
+                return "\(field.name).enum contains control characters"
+            }
             if field.enumValues != nil, field.type != .string { return "\(field.name).enum on a non-string field" }
             if let values = field.enumValues, values.isEmpty { return "\(field.name).enum is empty" }
             if let low = field.minLength, let high = field.maxLength, low > high { return "\(field.name).minLength > maxLength" }

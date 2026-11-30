@@ -43,6 +43,9 @@ final class DurabilityTests: XCTestCase {
         let started = try await first.registry.start(tool: "migrate", serverName: "build-agent")
         XCTAssertEqual(started.phase, .submitting)
         XCTAssertNil(started.taskId)
+        let beforeKill = await first.registry.events().map(\.kind)
+        XCTAssertTrue(beforeKill.contains(.submitFailed(consecutiveFailures: 1)))
+        XCTAssertFalse(beforeKill.contains(.pollFailed(consecutiveFailures: 1)), "no poll was sent")
 
         // Relaunch: a new registry over the same store.
         await server.setLosesResponses(false)

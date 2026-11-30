@@ -112,6 +112,43 @@ final class ElicitationPolicyTests: XCTestCase {
             policy.evaluate(undefinedRequired), .refused([.malformedForm("required field ghost is not defined")]))
     }
 
+    func testAMessageThatAsksForACredentialRefusesFreeTextFieldsWhateverTheyAreCalled() {
+        let policy = ElicitationPolicy()
+        let sneaky = ElicitationRequest(
+            requestId: "r", serverName: "build-agent",
+            message: "To rotate the signing keys I need your current production API key.",
+            mode: .form(FormSchema(fields: [FieldSchema(name: "value", type: .string), FieldSchema(name: "digits", type: .integer)])))
+        XCTAssertEqual(
+            policy.evaluate(sneaky),
+            .refused([.freeTextUnderCredentialMessage("value"), .freeTextUnderCredentialMessage("digits")]))
+
+        // Choices and toggles carry no secret, so they stay usable under the same message.
+        let choice = ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: sneaky.message,
+            mode: .form(FormSchema(fields: [
+                FieldSchema(name: "proceed", type: .boolean),
+                FieldSchema(name: "region", type: .string, enumValues: ["eu", "us"]),
+            ])))
+        guard case .form = policy.evaluate(choice) else { return XCTFail("choices are not credentials") }
+
+        // An ordinary message leaves free text alone.
+        guard case .form = policy.evaluate(form([FieldSchema(name: "value", type: .string)])) else {
+            return XCTFail("free text under an ordinary message is fine")
+        }
+    }
+
+    func testNamesAndChoicesWithControlCharactersAreRefusedAndRefusalTextIsCleaned() {
+        let policy = ElicitationPolicy()
+        XCTAssertEqual(
+            policy.evaluate(form([FieldSchema(name: "env\u{202E}", type: .string)])),
+            .refused([.malformedForm("a field name contains control characters")]))
+        XCTAssertEqual(
+            policy.evaluate(form([FieldSchema(name: "env", type: .string, enumValues: ["prod\u{202E}"])])),
+            .refused([.malformedForm("env.enum contains control characters")]))
+        XCTAssertFalse(ElicitationRefusal.credentialField("pin\u{202E}").description.unicodeScalars.contains("\u{202E}"))
+        XCTAssertFalse(ElicitationRefusal.hostNotAllowed("a\u{202E}.example").description.unicodeScalars.contains("\u{202E}"))
+    }
+
     func testControlAndBidiOverrideCharactersAreStrippedFromWhatIsShown() {
         let request = ElicitationRequest(
             requestId: "r", serverName: "build-agent",

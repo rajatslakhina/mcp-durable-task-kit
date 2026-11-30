@@ -31,6 +31,57 @@ final class RobustnessTests: XCTestCase {
         XCTAssertEqual(submits, 0)
     }
 
+    func testACorruptStoreThatCouldNotBeMovedAsideIsNotOverwritten() async throws {
+        let registry = TaskRegistry(
+            transport: ScriptedTaskServer(scripts: ["migrate": []]), store: UnmovableCorruptStore(), clock: ManualTaskClock())
+        await registry.restore()
+        let status = await registry.storeStatus()
+        XCTAssertEqual(status, .unavailable("corrupt store could not be moved aside"))
+        do {
+            _ = try await registry.start(tool: "migrate", serverName: "build-agent")
+            XCTFail("the corrupt file is still in place; saving would overwrite it")
+        } catch {
+            XCTAssertEqual(error as? RegistryError, .persistenceUnavailable)
+        }
+    }
+
+    func testTheFirstWriteRestoresFirstSoUnloadedRecordsAreNotReplaced() async throws {
+        var existing = TaskRecord(localId: "earlier", serverName: "s", toolName: "t", arguments: [:], nowMs: 0)
+        existing.taskId = "T-earlier"
+        existing.phase = .remote(.working)
+        let store = InMemoryTaskStore(records: [existing])
+        let transport = QueueTransport()
+        await transport.queue(submits: [.success(ServerTaskSnapshot(taskId: "T-new", status: .working))])
+        let harness = Harness(transport: transport, store: store)
+        let before = await harness.registry.storeStatus()
+        XCTAssertEqual(before, .notRestored)
+
+        // The app forgot to call restore() and goes straight to start().
+        let started = try await harness.registry.start(tool: "migrate", serverName: "build-agent")
+
+        XCTAssertEqual(Set(store.records.map(\.localId)), ["earlier", started.localId])
+        let after = await harness.registry.storeStatus()
+        XCTAssertEqual(after, .ready)
+    }
+
+    func testOverlappingPollCallsDoNotPollTheSameTaskTwice() async throws {
+        let transport = SelectiveGateTransport(parkedTaskId: "A")
+        let harness = Harness(transport: transport)
+        _ = try await harness.registry.start(tool: "first", serverName: "s")
+        harness.clock.advance(byMs: 1)
+        _ = try await harness.registry.start(tool: "second", serverName: "s")
+
+        harness.clock.advance(byMs: 5_000)
+        let first = Task { await harness.registry.pollDueTasks() }   // polls A (parks), then B
+        await transport.waitUntilParked()
+        await harness.registry.pollDueTasks()                        // A is in flight; polls B
+        await transport.release()
+        await first.value
+
+        let polls = await transport.statusCalls(for: "B")
+        XCTAssertEqual(polls, 1, "the first call polled B again right after the second call had")
+    }
+
     func testACorruptStoreIsMovedAsideAndANewOneCanBeWritten() async throws {
         let url = try temporaryStoreURL()
         try Data("garbage".utf8).write(to: url)

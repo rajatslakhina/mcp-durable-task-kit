@@ -9,7 +9,10 @@ public struct RegistryEvent: Sendable, Equatable, Identifiable {
         case acknowledged(taskId: String)
         case phaseChanged(from: TaskPhase, to: TaskPhase)
         case staleResponseDropped
+        /// A status poll, lookup by key or answer delivery failed.
         case pollFailed(consecutiveFailures: Int)
+        /// A submit (or resubmit) got no response. It may have landed; the next poll asks by key.
+        case submitFailed(consecutiveFailures: Int)
         case adoptedByKey(taskId: String)
         case orphaned
         case resubmitted
@@ -28,6 +31,17 @@ public struct RegistryEvent: Sendable, Equatable, Identifiable {
     public let kind: Kind
 
     public var id: UInt64 { sequence }
+}
+
+/// Whether the registry may write its store.
+public enum StoreStatus: Equatable, Sendable {
+    /// `restore()` has not run yet. The first call that needs the store runs it.
+    case notRestored
+    case ready
+    /// The last `restore()` could not read the store (a newer build's file, an I/O error such
+    /// as reading before the first unlock after a reboot, or a corrupt file that could not be
+    /// moved aside). Writes are refused until a later `restore()` succeeds.
+    case unavailable(String)
 }
 
 public enum RegistryError: Error, Equatable, Sendable {
@@ -67,10 +81,12 @@ public enum RegistryError: Error, Equatable, Sendable {
 /// - *Bounded.* At most `policy.maxRecords` records and `eventLogCapacity` events. (One
 ///   exception: if a build lowers `maxRecords`, `restore()` keeps unfinished tasks above the
 ///   new cap rather than drop live work, and `start` refuses new tasks until they finish.)
-/// - *The store is never overwritten blind.* If `restore()` cannot read the store (a file
-///   from a newer build, or an I/O error), the registry refuses to write it, and `start`
-///   throws `.persistenceUnavailable`, until a later `restore()` succeeds. Call `restore()`
-///   before anything else.
+/// - *The store is never overwritten blind.* The first call that needs the store runs
+///   `restore()` if the app has not, so nothing is written over records that were never
+///   loaded. If `restore()` cannot read the store (a newer build's file, an I/O error, a
+///   corrupt file that could not be moved aside), the registry refuses to write it, and
+///   `start` throws `.persistenceUnavailable`, until a later `restore()` succeeds. Check
+///   `storeStatus()`; on iOS, call `restore()` again when protected data becomes available.
 ///
 /// At most one exchange per task is in flight. Each `pollDueTasks()` call polls its due tasks
 /// one after another; two overlapping calls (a timer and a push handler) can run exchanges for
@@ -103,6 +119,8 @@ public actor TaskRegistry {
     /// False after a `restore()` that could not read the store; writes are refused until a
     /// later `restore()` succeeds, so an unreadable or newer file is never overwritten.
     private var storeWritable = true
+    private var hasRestored = false
+    private var unavailableReason: String?
     /// Last-contact time as of the last write, per task, to throttle contact-only writes.
     private var persistedContactMs: [String: Int64] = [:]
     static let contactPersistIntervalMs: Int64 = 60_000
@@ -133,23 +151,27 @@ public actor TaskRegistry {
     /// - Returns: how many records were restored.
     @discardableResult
     public func restore() -> Int {
+        hasRestored = true
         let loaded: [TaskRecord]
         do {
             loaded = try store.load()
         } catch StoreError.corrupt(let quarantinedTo) {
-            // The unreadable file was moved aside (or there was nothing to move), so writing a
-            // fresh store loses nothing.
-            storeWritable = true
+            // Writing a fresh store is safe only if the unreadable file was moved aside.
+            let movedAside = quarantinedTo != nil
+            storeWritable = movedAside
+            unavailableReason = movedAside ? nil : "corrupt store could not be moved aside"
             emit(.storeUnreadable("corrupt; moved to \(quarantinedTo ?? "nowhere")"), "")
             return 0
         } catch {
             // A newer build's file or an I/O error: keep the file exactly as it is.
             let writable = false
             storeWritable = writable
+            unavailableReason = String(describing: error)
             emit(.storeUnreadable(String(describing: error)), "")
             return 0
         }
         storeWritable = true
+        unavailableReason = nil
         let now = clock.nowMs()
         var count = 0
         for loadedRecord in loaded where records[loadedRecord.localId] == nil {
@@ -171,11 +193,26 @@ public actor TaskRegistry {
         return count
     }
 
+    /// Whether the registry may write its store.
+    public func storeStatus() -> StoreStatus {
+        guard hasRestored else { return .notRestored }
+        if storeWritable { return .ready }
+        return .unavailable(unavailableReason ?? "unreadable store")
+    }
+
+    /// Runs `restore()` once if the app has not, so the first write never replaces records
+    /// that were never loaded.
+    private func restoreIfNeeded() {
+        let needed = !hasRestored
+        if needed { restore() }
+    }
+
     /// Starts a long-running tool call.
     ///
     /// The record is saved *before* the submit is sent. If the submit fails or its response
     /// is lost, the task stays `.submitting` and the next poll asks the server by key.
     public func start(tool: String, arguments: [String: String] = [:], serverName: String) async throws -> TaskRecord {
+        restoreIfNeeded()
         pruneTerminalRecords()
         guard records.count < policy.maxRecords else { throw RegistryError.capacityExceeded(policy.maxRecords) }
         let localId = makeLocalId()
@@ -209,6 +246,7 @@ public actor TaskRegistry {
     /// Polls every unfinished task that is due, oldest first, one at a time, and expires
     /// tasks whose TTL has passed.
     public func pollDueTasks() async {
+        restoreIfNeeded()
         let now = clock.nowMs()
         for localId in Array(records.keys) {
             expireIfOverdue(localId, now: now)
@@ -228,6 +266,7 @@ public actor TaskRegistry {
     /// - Returns: whether a matching unfinished task was found.
     @discardableResult
     public func handleWake(_ hint: PushHint) -> Bool {
+        restoreIfNeeded()
         guard let match = records.values.first(where: { $0.taskId == hint.taskId && !$0.phase.isTerminal }) else {
             return false
         }
@@ -326,8 +365,9 @@ public actor TaskRegistry {
     }
 
     /// Milliseconds until the next poll or expiry is due (0 if overdue), or `nil` when nothing
-    /// needs scheduling. Tasks with an exchange in flight are skipped: the call that owns the
-    /// exchange schedules them when it completes.
+    /// needs scheduling now. Tasks with an exchange in flight are skipped, so ask again
+    /// (`nextPollDecision`) after any registry call returns: `start`, `answer`, `cancel` and
+    /// `pollDueTasks` all change what is due.
     public func nextDueInMs() -> Int64? {
         let now = clock.nowMs()
         var earliest: Int64?
@@ -473,7 +513,10 @@ public actor TaskRegistry {
         }
         records[localId] = current
         if old != current.phase { emit(.phaseChanged(from: old, to: current.phase), localId) }
-        emit(.pollFailed(consecutiveFailures: current.consecutiveFailures), localId)
+        let failed: RegistryEvent.Kind = duringSubmit
+            ? .submitFailed(consecutiveFailures: current.consecutiveFailures)
+            : .pollFailed(consecutiveFailures: current.consecutiveFailures)
+        emit(failed, localId)
         let delay = policy.nextDelayMs(
             intervalMs: current.pollIntervalMs, consecutiveFailures: current.consecutiveFailures, jitter: jitter())
         dueAtMs[localId] = Saturating.add(now, delay)
