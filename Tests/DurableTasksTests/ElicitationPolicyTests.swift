@@ -1,0 +1,200 @@
+import Foundation
+import XCTest
+@testable import DurableTasks
+
+final class ElicitationPolicyTests: XCTestCase {
+    private func form(_ fields: [FieldSchema], required: [String] = []) -> ElicitationRequest {
+        ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: "?",
+            mode: .form(FormSchema(fields: fields, required: required)))
+    }
+
+    private func refusedFields(_ verdict: ElicitationVerdict) -> [String] {
+        guard case let .refused(reasons) = verdict else { return [] }
+        return reasons.compactMap {
+            if case let .credentialField(name) = $0 { return name }
+            return nil
+        }
+    }
+
+    func testCredentialLookingFieldsAreRefusedHoweverTheyAreSpelled() {
+        let policy = ElicitationPolicy()
+        let names = [
+            "password", "apiKey", "api_key", "API-Key", "accessToken", "OTPCode", "pinCode",
+            "clientSecret", "seed phrase", "privateKey", "cardCVV",
+        ]
+        for name in names {
+            let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
+            XCTAssertEqual(refusedFields(verdict), [name], "\(name) should be refused")
+        }
+    }
+
+    func testOrdinaryFieldsAreRendered() {
+        let policy = ElicitationPolicy()
+        for name in ["environment", "shipping", "spinner", "pinnacle", "keyboardLayout", "tokenizerName"] {
+            let verdict = policy.evaluate(form([FieldSchema(name: name, type: .string)]))
+            guard case .form = verdict else { return XCTFail("\(name) was refused: \(verdict)") }
+        }
+    }
+
+    func testThePolicyFailsClosedOnAmbiguousNames() {
+        // "tokenCount" is probably harmless, but the policy cannot tell, so it refuses.
+        let verdict = ElicitationPolicy().evaluate(form([FieldSchema(name: "tokenCount", type: .integer)]))
+        XCTAssertEqual(refusedFields(verdict), ["tokenCount"])
+    }
+
+    func testPasswordFormatAndCredentialTitlesAreRefusedEvenWithAnInnocentName() {
+        let policy = ElicitationPolicy()
+        let byFormat = policy.evaluate(form([FieldSchema(name: "field1", type: .string, format: "password")]))
+        XCTAssertEqual(refusedFields(byFormat), ["field1"])
+        let byTitle = policy.evaluate(form([FieldSchema(name: "field2", title: "Your PIN", type: .string)]))
+        XCTAssertEqual(refusedFields(byTitle), ["field2"])
+    }
+
+    func testAnEmptyFormIsRefused() {
+        XCTAssertEqual(ElicitationPolicy().evaluate(form([])), .refused([.emptyForm]))
+    }
+
+    func testTheRenderedFormNamesTheServerAndTruncatesLongMessages() {
+        let policy = ElicitationPolicy(maxMessageLength: 10)
+        let request = ElicitationRequest(
+            requestId: "r", serverName: "build-agent", message: String(repeating: "x", count: 50),
+            mode: .form(FormSchema(fields: [FieldSchema(name: "environment", type: .string)])))
+        guard case let .form(spec) = policy.evaluate(request) else { return XCTFail("expected a form") }
+        XCTAssertEqual(spec.requestingServer, "build-agent")
+        XCTAssertEqual(spec.message, String(repeating: "x", count: 10) + "…")
+    }
+
+    private func link(_ url: String, policy: ElicitationPolicy = ElicitationPolicy()) -> ElicitationVerdict {
+        policy.evaluate(ElicitationRequest(requestId: "r", serverName: "auth", message: "Sign in", mode: .url(url)))
+    }
+
+    func testOnlyPlainHttpsLinksAreOpened() {
+        guard case let .link(_, host) = link("https://Auth.Example.com/consent?state=1") else {
+            return XCTFail("an https link should open")
+        }
+        XCTAssertEqual(host, "auth.example.com")
+        XCTAssertEqual(link("http://auth.example.com/consent"), .refused([.insecureURL(scheme: "http")]))
+        XCTAssertEqual(link("javascript:alert(1)"), .refused([.insecureURL(scheme: "javascript")]))
+        XCTAssertEqual(link("https://user:pw@auth.example.com/"), .refused([.urlHasCredentials]))
+        XCTAssertEqual(link("not a url at all"), .refused([.malformedURL]))
+    }
+
+    func testLinkLengthIsCappedAtTheLimitInclusive() {
+        let prefix = "https://auth.example.com/?q="
+        let atLimit = prefix + String(repeating: "a", count: 4_000 - prefix.count)
+        guard case .link = link(atLimit) else { return XCTFail("a 4,000-character link is allowed") }
+        XCTAssertEqual(link(atLimit + "a"), .refused([.urlTooLong(length: 4_001)]))
+    }
+
+    func testAnAllowListRestrictsHosts() {
+        let policy = ElicitationPolicy(allowedURLHosts: ["Auth.Example.com"])
+        guard case .link = link("https://auth.example.com/x", policy: policy) else {
+            return XCTFail("an allowed host should open")
+        }
+        XCTAssertEqual(link("https://evil.example/x", policy: policy), .refused([.hostNotAllowed("evil.example")]))
+    }
+
+    func testWordSplittingHandlesCamelCaseAcronymsAndSeparators() {
+        XCTAssertEqual(ElicitationPolicy.words(in: "OTPCode"), ["otp", "code"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "apiKey"), ["api", "key"])
+        XCTAssertEqual(ElicitationPolicy.words(in: "API-Key_v2 name"), ["api", "key", "v2", "name"])
+        XCTAssertEqual(ElicitationPolicy.words(in: ""), [])
+        XCTAssertEqual(ElicitationPolicy.words(in: "--"), [])
+    }
+}
+
+final class FormValidationTests: XCTestCase {
+    private let spec = FormSpec(
+        requestId: "r", requestingServer: "s", message: "m",
+        fields: [
+            FieldSchema(name: "environment", type: .string, enumValues: ["staging", "production"]),
+            FieldSchema(name: "batchSize", type: .integer, minimum: 1, maximum: 500),
+            FieldSchema(name: "ratio", type: .number, maximum: 1),
+            FieldSchema(name: "dryRun", type: .boolean),
+            FieldSchema(name: "note", type: .string, minLength: 3, maxLength: 5),
+        ],
+        required: ["environment", "batchSize"])
+
+    func testValidInputBecomesTypedValuesAndEmptyOptionalsAreOmitted() throws {
+        let values = try spec.validate([
+            "environment": "staging", "batchSize": " 100 ", "ratio": "0.5", "dryRun": "TRUE", "note": "",
+        ]).get()
+        XCTAssertEqual(values, [
+            "environment": .string("staging"), "batchSize": .integer(100), "ratio": .number(0.5), "dryRun": .boolean(true),
+        ])
+    }
+
+    func testEveryProblemIsReportedAtOnce() {
+        let result = spec.validate([
+            "environment": "qa", "batchSize": "900", "ratio": "nan", "dryRun": "yes", "note": "toolong", "extra": "1",
+        ])
+        guard case let .failure(error) = result else { return XCTFail("expected failure") }
+        XCTAssertEqual(error.errors, [
+            .unknownField("extra"), .notInEnum("environment"), .aboveMaximum("batchSize"),
+            .wrongType("ratio"), .wrongType("dryRun"), .tooLong("note"),
+        ])
+    }
+
+    func testMissingRequiredFieldsAndOutOfRangeIntegersAreCaught() {
+        guard case let .failure(error) = spec.validate(["batchSize": "99999999999999999999999"]) else {
+            return XCTFail("expected failure")
+        }
+        XCTAssertEqual(error.errors, [.missingRequired("environment"), .wrongType("batchSize")])
+    }
+
+    func testTypedValuesAreCheckedWithTheSameRules() {
+        XCTAssertEqual(spec.check(["environment": .string("staging"), "batchSize": .integer(10)]), [])
+        XCTAssertEqual(
+            spec.check(["environment": .integer(1), "batchSize": .integer(0), "ratio": .number(.infinity)]),
+            [.wrongType("environment"), .belowMinimum("batchSize"), .wrongType("ratio")])
+    }
+}
+
+final class FormSchemaDecodingTests: XCTestCase {
+    private func decode(_ json: String) throws -> FormSchema {
+        try FormSchema.decode(jsonSchema: Data(json.utf8))
+    }
+
+    func testAFlatSchemaDecodesWithFieldsInNameOrder() throws {
+        let schema = try decode("""
+        {"type":"object","required":["env"],"properties":{
+          "env":{"type":"string","title":"Environment","enum":["staging","production"]},
+          "batch":{"type":"integer","minimum":1,"maximum":500},
+          "dryRun":{"type":"boolean"}}}
+        """)
+        XCTAssertEqual(schema.fields.map(\.name), ["batch", "dryRun", "env"])
+        XCTAssertEqual(schema.required, ["env"])
+        let env = schema.fields.first { $0.name == "env" }
+        XCTAssertEqual(env?.enumValues, ["staging", "production"])
+        XCTAssertEqual(schema.fields.first?.maximum, 500)
+    }
+
+    func testAnythingRicherThanAFlatFormIsRejected() {
+        XCTAssertThrowsError(try decode(#"{"type":"object","properties":{"a":{"type":"object"}}}"#)) {
+            XCTAssertEqual($0 as? SchemaError, .unsupportedType(field: "a", type: "object"))
+        }
+        XCTAssertThrowsError(try decode(#"{"type":"array"}"#)) {
+            XCTAssertEqual($0 as? SchemaError, .notAnObject)
+        }
+        XCTAssertThrowsError(try decode(#"{"type":"object","properties":{"n":{"type":"number","enum":[1,2]}}}"#)) {
+            XCTAssertEqual($0 as? SchemaError, .malformed("n.enum"))
+        }
+        XCTAssertThrowsError(try decode(#"{"type":"object","properties":{},"required":["ghost"]}"#)) {
+            XCTAssertEqual($0 as? SchemaError, .malformed("required field ghost is not defined"))
+        }
+        XCTAssertThrowsError(try decode("{ nope")) {
+            XCTAssertEqual($0 as? SchemaError, .malformed("not JSON"))
+        }
+        XCTAssertThrowsError(try decode(#"{"type":"object","properties":{"s":{"type":"string","minLength":5,"maxLength":2}}}"#)) {
+            XCTAssertEqual($0 as? SchemaError, .malformed("s.minLength > maxLength"))
+        }
+    }
+
+    func testTheFieldCountIsCapped() {
+        let properties = (0...FormSchema.maxFields).map { "\"f\($0)\":{\"type\":\"string\"}" }.joined(separator: ",")
+        XCTAssertThrowsError(try decode("{\"type\":\"object\",\"properties\":{\(properties)}}")) {
+            XCTAssertEqual($0 as? SchemaError, .tooManyFields(FormSchema.maxFields + 1))
+        }
+    }
+}
